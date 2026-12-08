@@ -216,6 +216,7 @@ public:
 	virtual void write_cnxx(uint8_t offset, uint8_t data) { device().logerror("a2bus: unhandled write %02x to Cn%02x\n", data, offset); }
 	virtual uint8_t read_c800(uint16_t offset) { return 0; }      // C800 - /IOSTB
 	virtual void write_c800(uint16_t offset, uint8_t data) {device().logerror("a2bus: unhandled write %02x to %04x\n", data, offset + 0xc800); }
+	virtual device_a2bus_card_interface *virtual_slot(unsigned slot) { return nullptr; }
 	virtual bool take_c800() const { return false; }   // override and return true if your card can take over the /IOSTB space
 	virtual uint8_t read_inh_rom(uint16_t offset) { return 0; }
 	virtual void write_inh_rom(uint16_t offset, uint8_t data) { }

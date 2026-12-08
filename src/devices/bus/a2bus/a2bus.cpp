@@ -219,16 +219,14 @@ void a2bus_device::set_rdy_line(bool ready, int slot)
 
 device_a2bus_card_interface *a2bus_device::get_a2bus_card(int slot)
 {
-	if (slot < 0)
-	{
+	if (slot < 0 || slot >= 8)
 		return nullptr;
-	}
-
 	if (m_device_list[slot])
-	{
 		return m_device_list[slot];
-	}
-
+	for (auto *card : m_device_list)
+		if (card)
+			if (auto *window = card->virtual_slot(slot))
+				return window;
 	return nullptr;
 }
 

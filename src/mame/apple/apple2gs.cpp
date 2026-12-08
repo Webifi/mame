@@ -6336,9 +6336,9 @@ u8 apple2gs_state::c080_r(offs_t offset)
 			}
 			else
 			{
-				if (m_slotdevice[slot] != nullptr)
+				if (m_a2bus->get_a2bus_card(slot) != nullptr)
 				{
-					return m_slotdevice[slot]->read_c0nx(offset % 0x10);
+					return m_a2bus->get_a2bus_card(slot)->read_c0nx(offset % 0x10);
 				}
 			}
 		}
@@ -6388,9 +6388,9 @@ void apple2gs_state::c080_w(offs_t offset, u8 data)
 		}
 		else
 		{
-			if (m_slotdevice[slot] != nullptr)
+			if (m_a2bus->get_a2bus_card(slot) != nullptr)
 			{
-				m_slotdevice[slot]->write_c0nx(offset % 0x10, data);
+				m_a2bus->get_a2bus_card(slot)->write_c0nx(offset % 0x10, data);
 			}
 		}
 	}
@@ -6402,15 +6402,15 @@ u8 apple2gs_state::read_slot_rom(int slotbias, int offset)
 
 	slow_cycle();
 
-	if (m_slotdevice[slotnum] != nullptr)
+	if (m_a2bus->get_a2bus_card(slotnum) != nullptr)
 	{
 		// a bus fight here is resolved as "first-one-wins"
-		if ((m_cnxx_slot == CNXX_UNCLAIMED) && (m_slotdevice[slotnum]->take_c800()) && (!machine().side_effects_disabled()))
+		if ((m_cnxx_slot == CNXX_UNCLAIMED) && (m_a2bus->get_a2bus_card(slotnum)->take_c800()) && (!machine().side_effects_disabled()))
 		{
 			m_cnxx_slot = slotnum;
 		}
 
-		return m_slotdevice[slotnum]->read_cnxx(offset&0xff);
+		return m_a2bus->get_a2bus_card(slotnum)->read_cnxx(offset&0xff);
 	}
 
 	return read_floatingbus();
@@ -6422,14 +6422,14 @@ void apple2gs_state::write_slot_rom(int slotbias, int offset, u8 data)
 
 	slow_cycle();
 
-	if (m_slotdevice[slotnum] != nullptr)
+	if (m_a2bus->get_a2bus_card(slotnum) != nullptr)
 	{
-		if ((m_cnxx_slot == CNXX_UNCLAIMED) && (m_slotdevice[slotnum]->take_c800()) && !machine().side_effects_disabled())
+		if ((m_cnxx_slot == CNXX_UNCLAIMED) && (m_a2bus->get_a2bus_card(slotnum)->take_c800()) && !machine().side_effects_disabled())
 		{
 			m_cnxx_slot = slotnum;
 		}
 
-		m_slotdevice[slotnum]->write_cnxx(offset&0xff, data);
+		m_a2bus->get_a2bus_card(slotnum)->write_cnxx(offset&0xff, data);
 	}
 }
 
@@ -6498,7 +6498,7 @@ u8 apple2gs_state::c800_r(offs_t offset)
 	const int internal = (m_intcxrom) || (m_intc8rom);
 	// Sample the owner before $CFFF clears it. The Zip data hook runs after
 	// this handler. Motherboard ROM is not this flag.
-	m_zip_c8_slot = !internal && (slot > 0) && (m_slotdevice[slot] != nullptr);
+	m_zip_c8_slot = !internal && (slot > 0) && (m_a2bus->get_a2bus_card(slot) != nullptr);
 
 	if ((offset == 0x7ff) && !machine().side_effects_disabled())
 	{
@@ -6511,10 +6511,10 @@ u8 apple2gs_state::c800_r(offs_t offset)
 		return m_rom[offset + 0x3c800];
 	}
 
-	if ((slot > 0) && (m_slotdevice[slot] != nullptr))
+	if ((slot > 0) && (m_a2bus->get_a2bus_card(slot) != nullptr))
 	{
 		slow_cycle();
-		return m_slotdevice[slot]->read_c800(offset&0xfff);
+		return m_a2bus->get_a2bus_card(slot)->read_c800(offset&0xfff);
 	}
 
 	return read_floatingbus();
@@ -6522,11 +6522,11 @@ u8 apple2gs_state::c800_r(offs_t offset)
 
 void apple2gs_state::c800_w(offs_t offset, u8 data)
 {
-	m_zip_c8_slot = (m_cnxx_slot > 0) && (m_slotdevice[m_cnxx_slot] != nullptr);
+	m_zip_c8_slot = (m_cnxx_slot > 0) && (m_a2bus->get_a2bus_card(m_cnxx_slot) != nullptr);
 	if (m_zip_c8_slot)
 	{
 		slow_cycle();
-		m_slotdevice[m_cnxx_slot]->write_c800(offset&0xfff, data);
+		m_a2bus->get_a2bus_card(m_cnxx_slot)->write_c800(offset&0xfff, data);
 	}
 
 	if (offset == 0x7ff)
