@@ -21,7 +21,7 @@ public:
 	// moves the clock edge, for a board that inverts the clock.
 	void set_clock_fraction(uint32_t numerator, uint32_t divider, uint32_t offset = 0) { m_clock_numerator = numerator; m_clock_divider = divider; m_clock_offset = offset; }
 	// Optional external mono reconstruction network, before output sampling.
-	void set_output_filter(const dac_filter::modes &poles, const dac_filter::modes &gains, unsigned count = 3)
+	void set_output_filter(const dac_filter::modes &poles, const dac_filter::modes &gains, unsigned count)
 	{
 		m_filter_poles = poles;
 		m_filter_gains = gains;
@@ -141,7 +141,7 @@ private:
 	dac_filter::modes m_filter_poles{}, m_filter_gains{};
 	unsigned m_filter_mode_count = 0;
 	bool m_filter_enabled = false;
-	double m_filter_state[6]{};
+	double m_filter_state[2 * dac_filter::MODES]{};
 	double m_filter_sum = 0;
 	uint64_t m_filter_tick = 0;
 	int32_t m_filter_sample = 0;

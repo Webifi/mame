@@ -1,5 +1,5 @@
 // license:BSD-3-Clause
-// Exact integration of a real pole and two conjugate pole pairs.
+// Exact integration of up to four modes: real poles and conjugate pole pairs.
 // Configured by the board, not by the DOC register or oscillator state.
 #ifndef MAME_SOUND_DAC_FILTER_H
 #define MAME_SOUND_DAC_FILTER_H
@@ -14,17 +14,18 @@
 class dac_filter
 {
 public:
-	using modes = std::array<std::complex<double>, 3>;
-	void configure(unsigned clock, unsigned rate, const modes &poles, const modes &gains, unsigned mode_count = 3)
+	static constexpr unsigned MODES = 4;
+	using modes = std::array<std::complex<double>, MODES>;
+	void configure(unsigned clock, unsigned rate, const modes &poles, const modes &gains, unsigned mode_count)
 	{
-		assert(clock && rate && mode_count && mode_count <= 3);
+		assert(clock && rate && mode_count && mode_count <= MODES);
 		m_mode_count = mode_count;
 		m_steps.resize((clock + rate - 1) / rate + 1);
 		for (unsigned clocks = 0; clocks < m_steps.size(); ++clocks)
 			for (unsigned mode = 0; mode < m_mode_count; ++mode)
 			{
 				const auto e = std::exp(poles[mode] * (double(clocks) / clock));
-				const auto j = gains[mode] * (e - 1.0) / poles[mode] * double(clock) * (mode ? 2.0 : 1.0);
+				const auto j = gains[mode] * (e - 1.0) / poles[mode] * double(clock) * (poles[mode].imag() ? 2.0 : 1.0);
 				m_steps[clocks][mode] = {e.real(), e.imag(), j.real(), j.imag()};
 			}
 	}
@@ -49,7 +50,7 @@ public:
 
 private:
 	unsigned m_mode_count = 0;
-	std::vector<std::array<std::array<double, 4>, 3>> m_steps;
+	std::vector<std::array<std::array<double, 4>, MODES>> m_steps;
 };
 
 #endif // MAME_SOUND_DAC_FILTER_H

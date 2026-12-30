@@ -242,7 +242,7 @@ void es5503_device::device_reset()
 	m_audio_clocks = 0;
 	m_audio_index = m_stream->start_index();
 	m_audio_end = m_stream->sample_to_time(m_audio_index).as_ticks(m_input_clock);
-	std::fill_n(m_filter_state, 6, 0);
+	std::fill(std::begin(m_filter_state), std::end(m_filter_state), 0);
 	m_filter_sum = 0;
 	m_filter_tick = m_tick;
 	m_filter_sample = 0;

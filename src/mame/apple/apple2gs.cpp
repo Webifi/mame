@@ -62,6 +62,7 @@
 #include "applesqueezer.h"
 #include "osdcore.h"
 
+#include "a2gsout.h"
 #include "apple2video.h"
 
 #include "apple2common.h"
@@ -81,7 +82,6 @@
 #include "machine/timer.h"
 #include "machine/z80scc.h"
 #include "sound/es5503.h"
-#include "sound/spkrdev.h"
 
 #include "machine/applefdintf.h"
 #include "machine/iwm.h"
@@ -150,7 +150,7 @@ public:
 		  m_a2common(*this, "a2common"),
 		  //      m_a2host(*this, "a2host"),
 		  m_gameio(*this, "gameio"),
-		  m_speaker(*this, "speaker_sound"),
+		  m_sndout(*this, "sndout"),
 		  m_sndmono(*this, "sndmono"),
 		  m_sndleft(*this, "sndleft"),
 		  m_sndright(*this, "sndright"),
@@ -227,7 +227,7 @@ private:
 	required_device<apple2_common_device> m_a2common;
 //  required_device<apple2_host_device> m_a2host;
 	required_device<apple2_gameio_device> m_gameio;
-	required_device<speaker_sound_device> m_speaker;
+	required_device<apple2gs_output_device> m_sndout;
 	required_device<speaker_device> m_sndmono, m_sndleft, m_sndright;
 	memory_view m_upperbank, m_upperaux, m_upper00, m_upper01;
 	required_device<address_map_bank_device> m_c300bank;
@@ -552,8 +552,8 @@ private:
 	u8 m_glu_hold_data = 0;
 	u64 m_snd_slot = 0;
 	bool m_snd_force_on = false;
-	void sndglu_apply_vca();
-	float m_snd_gain_mono = -1.0f, m_snd_gain_side = -1.0f, m_snd_vca = -1.0f;
+	void sndglu_select_output();
+	float m_snd_gain_mono = -1.0f, m_snd_gain_side = -1.0f;
 	TIMER_CALLBACK_MEMBER(sndglu_commit_cb);
 
 	class trace_state;
@@ -1246,7 +1246,6 @@ void apple2gs_state::machine_start()
 			}
 		});
 	m_speaker_state = 0;
-	m_speaker->level_w(m_speaker_state);
 	m_upperbank.select(0);
 	m_upperaux.select(0);
 	m_upper00.select(0);
@@ -1271,11 +1270,6 @@ void apple2gs_state::machine_start()
 	std::fill(std::begin(m_megaii_ram), std::end(m_megaii_ram), 0);
 
 	std::fill(std::begin(m_glu_regs), std::end(m_glu_regs), 0);
-
-	// The one-bit speaker is full scale into the summer. The $C03C nibble is the
-	// VCA after that sum, applied in sndglu_apply_vca().
-	static const double click[2] = { 0.0, 1.0 };
-	m_speaker->set_levels(2, click);
 
 	// precalculate joystick time constants
 	m_x_calibration = attotime::from_nsec(10800).as_double();
@@ -1794,8 +1788,8 @@ void apple2gs_state::machine_reset()
 	if (m_trace) m_trace->reset();
 	m_snd_demux = ioport("snd_demux")->read() != 0;
 	m_doc->set_output_filter_enabled(!m_snd_demux);
-	m_snd_vca = -1.0f;
-	sndglu_apply_vca();
+	sndglu_select_output();
+	m_sndout->volume_w(m_sndglu_ctrl & 0x0f);
 
 	m_b0_0000bank.select(0);
 	m_e0_0000bank.select(0);
@@ -5114,38 +5108,20 @@ void apple2gs_state::lcrom_update()
 
 // most softswitches don't care about read vs write, so handle them here
 
-// The $C03C nibble is the amplifier after the DOC/speaker sum.
-// Step 0 is mute. No resistor values for a log taper were found, so
-// steps 1..15 are the linear fraction n/15 of full scale.
-static float sndglu_vca_gain(u8 step)
+// Called only at reset, because a new route gain drops samples. A stereo card takes
+// the DOC signal before the volume control, and the speaker bit stays on the mono path.
+void apple2gs_state::sndglu_select_output()
 {
-	return float(step & 0x0f) / 15.0f;
-}
-
-void apple2gs_state::sndglu_apply_vca()
-{
-	// The output choice changes only at reset. Changing a route gain while running drops output
-	// samples, so the VCA is a gain on the two sources instead.
 	const float mono = m_snd_demux ? 0.0f : 1.0f;
 	const float side = m_snd_demux ? 1.0f : 0.0f;
 	if ((mono != m_snd_gain_mono) || (side != m_snd_gain_side))
 	{
 		m_snd_gain_mono = mono;
 		m_snd_gain_side = side;
-		m_doc->set_route_gain(0, m_sndmono, 0, mono);
-		m_doc->set_route_gain(1, m_sndmono, 0, mono);
+		m_doc->set_route_gain(0, m_sndout, 0, mono);
+		m_doc->set_route_gain(1, m_sndout, 0, mono);
 		m_doc->set_route_gain(0, m_sndright, 0, side);
 		m_doc->set_route_gain(1, m_sndleft, 0, side);
-		m_speaker->set_route_gain(0, m_sndmono, 0, mono);
-		m_speaker->set_route_gain(0, m_sndleft, 0, side);
-		m_speaker->set_route_gain(0, m_sndright, 0, side);
-	}
-	const float g = sndglu_vca_gain(m_sndglu_ctrl);
-	if (g != m_snd_vca)
-	{
-		m_snd_vca = g;
-		m_doc->set_output_gain(ALL_OUTPUTS, g);
-		m_speaker->set_output_gain(ALL_OUTPUTS, g);
 	}
 }
 
@@ -5246,7 +5222,7 @@ void apple2gs_state::sndglu_ctrl_write(u8 data)
 		m_sndglu_pend_ram = ram;
 		m_sndglu_pend_auto = BIT(m_sndglu_ctrl, 5);
 	}
-	sndglu_apply_vca();
+	m_sndout->volume_w(m_sndglu_ctrl & 0x0f);
 }
 
 void apple2gs_state::sndglu_arm(bool is_read, u8 data, attotime request)
@@ -5374,7 +5350,7 @@ void apple2gs_state::do_io(int offset)
 
 		case 0x30:  // SPKR
 			m_speaker_state ^= 1;
-			m_speaker->level_w(m_speaker_state);
+			m_sndout->speaker_w(m_speaker_state, sndglu_now());
 
 			accel_temp_delay(5, (m_accel_slotspk & 1));
 			break;
@@ -8308,15 +8284,13 @@ void apple2gs_state::apple2gs(machine_config &config)
 
 	/* sound hardware */
 	// One mono sum (speaker, headphone, video pin) and the molex demultiplexer
-	// (even DOC channels right, odd channels left). sndglu_apply_vca() mutes
-	// the path that is not selected and applies the 16-step VCA to the other.
+	// (even DOC channels right, odd channels left). sndglu_select_output() mutes the
+	// DOC on the path that is not selected.
 	SPEAKER(config, "sndmono").front_center();
 	SPEAKER(config, "sndleft").front_left();
 	SPEAKER(config, "sndright").front_right();
-	SPEAKER_SOUND(config, m_speaker);
-	m_speaker->add_route(ALL_OUTPUTS, "sndmono", 1.00);
-	m_speaker->add_route(ALL_OUTPUTS, "sndleft", 1.00);
-	m_speaker->add_route(ALL_OUTPUTS, "sndright", 1.00);
+	APPLE2GS_OUTPUT(config, m_sndout).add_route(0, "sndmono", 0.5);
+	m_sndout->set_rom3(true);
 
 	ES5503(config, m_doc, A2GS_7M);
 	// Same exact NTSC clock ratio as BT_PER_SEC / (2 * BT_CLK), with
@@ -8326,19 +8300,21 @@ void apple2gs_state::apple2gs(machine_config &config)
 	m_doc->set_late_chip(true);
 	m_doc->set_channels(2);
 	m_doc->set_iigs_dac(true);
-	// ROM03 sound sheet 8: SR51/SR2/SR15=15k, SC24=1.5nF, SC15=3.9nF,
-	// SC14=220pF; SR16/SR43=10k, SC17=3.9nF, SC16=560pF. Including
-	// the loading between stages, H(s)=1/((1+3.24e-5*s+5.346e-10*s^2+
-	// 4.343625e-15*s^3)*(1+1.12e-5*s+2.184e-10*s^2)). These are its
-	// poles and steady-state residues, not a fit to an audio recording.
+	// Sound sheet 8, the same parts on ROM 01 and ROM 03: SR51/SR2/SR15=15k,
+	// SC24=1.5nF, SC15=3.9nF, SC14=220pF; SR16/SR43=10k, SC17=3.9nF,
+	// SC16=560pF. SC43=1.8nF on the MC3340 roll-off pin adds a pole with the
+	// 6.2k load inside that chip (data sheet, figure 2). Including the loading
+	// between stages, H(s)=1/((1+3.24e-5*s+5.346e-10*s^2+4.343625e-15*s^3)*
+	// (1+1.12e-5*s+2.184e-10*s^2)*(1+1.116e-5*s)). These are its poles and
+	// steady-state residues, not a fit to an audio recording.
 	m_doc->set_output_filter(
-		{{{-62671.010935312021, 0}, {-30202.956070805525, 52547.97163933207}, {-25641.025641025644, 62620.223433255531}}},
-		{{{0.83295036787945753, -0}, {0.85237541426630326, -1.9216565533963892}, {-0.76885059820603185, 1.0994546201934139}}}, 3);
+		{{{-62671.01093531205, 0}, {-30202.956070805518, 52547.97163933208}, {-25641.025641025644, 62620.22343325552}, {-89605.73476702509, 0}}},
+		{{{2.771037498476053, 0}, {-0.71721413827224, -2.2642593863202642}, {0.21995326108863356, 1.3248542499319709}, {-0.7765157438058342, 0}}}, 4);
 	m_doc->set_addrmap(0, &apple2gs_state::a2gs_es5503_map);
 	m_doc->irq_func().set(FUNC(apple2gs_state::doc_irq_w));
 	m_doc->adc_func().set(FUNC(apple2gs_state::doc_adc_read));
-	m_doc->add_route(0, "sndmono", 1.0);
-	m_doc->add_route(1, "sndmono", 1.0);
+	m_doc->add_route(0, m_sndout, 1.0);
+	m_doc->add_route(1, m_sndout, 1.0);
 	m_doc->add_route(0, "sndright", 1.0);
 	m_doc->add_route(1, "sndleft", 1.0);
 
@@ -8407,14 +8383,9 @@ void apple2gs_state::apple2gsr1(machine_config &config)
 	apple2gs(config);
 	m_doc->set_clock_fraction(945'000'000U, 132);
 	m_doc->set_late_chip(false);
+	m_sndout->set_rom3(false);
 	m_macadb->keyboard_connected_callback().set(FUNC(apple2gs_state::adb_keyboard_connected));
 	m_macadb->standard_timing_callback().set(FUNC(apple2gs_state::j13_enabled));
-
-	// ROM01 sound sheet 8 omits ROM03 SR51/SR2/SC24. Its first follower
-	// is a single SR15(15k)/SC14(220pF) pole, followed by the same second pair.
-	m_doc->set_output_filter(
-		{{{-303030.30303030304, 0}, {-25641.025641025644, 62620.223433255531}, {0, 0}}},
-		{{{0.056621431913898006, -0}, {0.47168928404305094, -0.33014257581209661}, {0, 0}}}, 2);
 
 	// 256K on board + 1M in the expansion slot was common for ROM 01
 	m_ram->set_default_size("1280K").set_extra_options("256K,512K,768K,1M,2M,3M,4M,4224K,4352K,5M,6M,7M,8M").set_default_value(0x00);
