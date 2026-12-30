@@ -5205,9 +5205,10 @@ void apple2gs_state::sndglu_schedule()
 	}
 }
 
-// One holding latch and one request flag. These internal selection rules
-// are inferred from the board wiring and the paired NinjaTracker sequences;
-// they are not a recovered GLU netlist.
+// One request flag, one byte for writes and one read latch: a write leaves the
+// last byte read in place. These internal selection rules are inferred from the
+// board wiring, the paired NinjaTracker sequences and Ian Brumby's DOCGRADE
+// disk; they are not a recovered GLU netlist.
 void apple2gs_state::sndglu_ctrl_write(u8 data)
 {
 	const attotime now = sndglu_now();
@@ -5288,7 +5289,6 @@ void apple2gs_state::sndglu_reg_write(u8 data)
 	const bool busy = sndglu_service(now);
 	if (m_trace)
 		m_trace->sndglu_log_access(13, false, data);
-	m_sndglu_dummy_read = data;
 	if (busy)
 	{
 		if (!m_sndglu_landed)
@@ -5327,6 +5327,8 @@ void apple2gs_state::sndglu_commit()
 	{
 		m_doc->synchronize_to(m_sndglu_transfer_at);
 		m_docram[addr] = m_sndglu_pend_data;
+		if (!m_sndglu_pend_data)
+			m_doc->schedule_wakeup();
 		if (m_trace) ++m_trace->m_glu_ram;
 	}
 	else
@@ -8342,7 +8344,9 @@ void apple2gs_state::apple2gs(machine_config &config)
 	ES5503(config, m_doc, A2GS_7M);
 	// Same exact NTSC clock ratio as BT_PER_SEC / (2 * BT_CLK), with
 	// 1.06 ns resolution for the DOC pin propagation delays.
-	m_doc->set_clock_fraction(945'000'000U, 132);
+	// ROM 03 boards clock the DOC on the other edge of the 7 MHz clock.
+	m_doc->set_clock_fraction(945'000'000U, 132, 66);
+	m_doc->set_late_chip(true);
 	m_doc->set_channels(2);
 	// ROM03 sound sheet 8: SR51/SR2/SR15=15k, SC24=1.5nF, SC15=3.9nF,
 	// SC14=220pF; SR16/SR43=10k, SC17=3.9nF, SC16=560pF. Including
@@ -8423,6 +8427,8 @@ void apple2gs_state::apple2gs(machine_config &config)
 void apple2gs_state::apple2gsr1(machine_config &config)
 {
 	apple2gs(config);
+	m_doc->set_clock_fraction(945'000'000U, 132);
+	m_doc->set_late_chip(false);
 	m_macadb->keyboard_connected_callback().set(FUNC(apple2gs_state::adb_keyboard_connected));
 	m_macadb->standard_timing_callback().set(FUNC(apple2gs_state::j13_enabled));
 

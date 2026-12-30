@@ -6,6 +6,11 @@
  * References: Ensoniq 5503 specification pp. 9-16, 19, 22; ICS1261
  * specification pp. 2-5, 11-12; Apple DOC ERS (25 June 1986) pp. 2, 4,
  * 6-9; Apple IIgs Technical Note 11; Cortland Sound ERS pp. 5-6.
+ * Swap timing is from a recording of a ROM 01 machine,
+ * https://github.com/virtualwebber/Cortland-Emulator (SoundAccuracy.md).
+ * Fetch, halt, swap, scan end and interrupt rules that the sheets leave open
+ * follow Ian Brumby's DOCGRADE test disk, with results from real machines in
+ * https://github.com/jawaidbazyar2/gssquared (Docs/DOCGRADE.md).
  *
  * One oscillator occupies eight input clocks. E-high is the host phase;
  * E-low presents a waveform address, with data sampled at E rising.
@@ -17,10 +22,10 @@
  * not expose CS/WE pins or insert wait states into the calling processor.
  * A caller making an E-low access must supply its own bus synchronization.
  *
- * The sheets do not define internal same-edge arbitration, the reset
- * latency of a CPU halt, duplicate interrupt depth, or the table-end
- * detector when resolution changes with a nonzero accumulator. Choices
- * for those cases are identified below, rather than treated as pin specs.
+ * Only the scan refreshes the registers, so a voice outside it loses them bit
+ * by bit after a second or more. That time differs between chips and with their
+ * temperature. Here every bit has a fixed time that fits DOCGRADE on a ROM 01 and
+ * on a ROM 03 machine. How the wave position fades is not known, so it stays.
  */
 
 #include "emu.h"
@@ -82,6 +87,9 @@ void es5503_device::device_start()
 	if (m_filter_mode_count)
 		m_output_filter.configure(m_input_clock, AUDIO_RATE, m_filter_poles, m_filter_gains, m_filter_mode_count);
 	m_timer = timer_alloc(FUNC(es5503_device::wakeup), this);
+	// Before the first request $E0 names voice 26 on many ROM 01 machines and
+	// voice 7 on the ROM 03 machine that was read.
+	m_irq_status = ((m_late_chip ? 7 : 26) << 1) | 0x41;
 	for (int d = 0; d < 256; ++d)
 		m_volume_gain[0][d] = d << VOLUME_BITS;
 	fill_knee_gain(m_volume_gain[1], VOLUME_UNIT);
@@ -94,11 +102,13 @@ void es5503_device::device_start()
 	save_pointer(STRUCT_MEMBER(m_oscillators, wavetblsize), 32);
 	save_pointer(STRUCT_MEMBER(m_oscillators, resolution), 32);
 	save_pointer(STRUCT_MEMBER(m_oscillators, accumulator), 32);
+	save_pointer(STRUCT_MEMBER(m_oscillators, start), 32);
 	save_pointer(STRUCT_MEMBER(m_oscillators, irqpend), 32);
+	save_pointer(STRUCT_MEMBER(m_oscillators, refreshed), 32);
 	save_item(NAME(m_input_clock));
 	save_item(NAME(m_clock_epoch));
 	save_item(NAME(m_oscsenabled));
-	save_item(NAME(m_scan_enabled));
+	save_item(NAME(m_scan_jump));
 	save_item(NAME(m_slot));
 	save_item(NAME(m_phase));
 	save_item(NAME(m_tick));
@@ -107,17 +117,17 @@ void es5503_device::device_start()
 	save_item(NAME(m_fetch_accumulator));
 	save_item(NAME(m_fetch_control));
 	save_item(NAME(m_fetch_volume));
-	save_item(NAME(m_fetch_active));
 	save_item(NAME(m_fetch_carry));
 	save_item(NAME(m_channel_strobe));
-	save_item(NAME(m_cstrb));
+	save_item(NAME(m_wave_bus));
 	save_item(NAME(m_host_operation));
 	save_item(NAME(m_host_address));
 	save_item(NAME(m_host_data));
-	save_item(NAME(m_irq_queue));
-	save_item(NAME(m_irq_count));
-	save_item(NAME(m_irq_last));
+	save_item(NAME(m_held_register));
+	save_item(NAME(m_held_until));
+	save_item(NAME(m_irq_status));
 	save_item(NAME(m_irq_level));
+	save_item(NAME(m_irq_new));
 	save_item(NAME(m_adc_result));
 	save_item(NAME(m_adc_tick));
 	save_item(NAME(m_dac_sample));
@@ -139,27 +149,29 @@ void es5503_device::device_reset()
 	// Dynamic-register decay on a held reset is documented, but its time
 	// constant is not. This API reset uses a deterministic quiet initial
 	// state; it is not an emulation of a timed assertion of the RES pin.
-	for (auto &o : m_oscillators)
-		o = oscillator{};
 	configure_clock();
 	m_tick = machine().time().as_ticks(m_input_clock);
-	m_clock_epoch = ((m_tick + m_clock_divider - 1) / m_clock_divider) * m_clock_divider;
+	for (auto &o : m_oscillators)
+	{
+		o = oscillator{};
+		o.refreshed = m_tick;
+	}
+	m_clock_epoch = ((m_tick + m_clock_divider - 1) / m_clock_divider) * m_clock_divider + m_clock_offset;
 	m_next_tick = m_clock_epoch + 4 * uint64_t(m_clock_divider) + m_e_fall_delay;
 	m_slot = 0;
 	m_phase = ADDRESS;
-	m_oscsenabled = m_scan_enabled = 1;
-	m_fetch_active = m_fetch_carry = false;
+	m_oscsenabled = 1;
+	m_scan_jump = false;
+	m_fetch_carry = false;
 	m_fetch_address = m_fetch_accumulator = 0;
 	m_fetch_control = 1;
 	m_fetch_volume = 0;
 	m_channel_strobe = 15;
-	m_cstrb = false;
+	m_wave_bus = 0;
 	m_host_operation = HOST_NONE;
 	m_host_address = m_host_data = 0;
-	std::fill_n(m_irq_queue, 32, 0);
-	m_irq_count = 0;
-	m_irq_last = 0xff;
-	m_irq_level = false;
+	m_held_until = 0;
+	m_irq_level = m_irq_new = false;
 	m_irq_func(0);
 	m_adc_tick = 0;
 	m_adc_result = 0;
@@ -188,6 +200,8 @@ void es5503_device::device_clock_changed()
 	const uint64_t adc_left = m_adc_tick ? m_adc_tick - m_tick : 0;
 	configure_clock();
 	m_tick = machine().time().as_ticks(m_input_clock);
+	for (auto &o : m_oscillators)
+		o.refreshed = m_tick;
 	m_clock_epoch = m_tick;
 	m_next_tick = m_tick + left;
 	m_adc_tick = adc_left ? m_tick + adc_left : 0;
@@ -240,6 +254,12 @@ void es5503_device::write_latched(offs_t offset, u8 data, uint64_t fall)
 	assert(fall >= m_tick);
 	advance_ticks(fall, true);
 	assert(m_phase == ADDRESS && m_next_tick == fall);
+	// An access in the slot after a register write still selects that register.
+	// Probably chip select stays low and the chip latches no new address.
+	if (held(fall))
+		offset = m_held_register;
+	m_held_register = offset;
+	m_held_until = fall + 8 * uint64_t(m_clock_divider);
 	m_host_operation = HOST_WRITE;
 	m_host_address = offset;
 	m_host_data = data;
@@ -252,12 +272,16 @@ u8 es5503_device::read_latched(offs_t offset, uint64_t fall)
 	assert(fall >= m_tick);
 	advance_ticks(fall, true);
 	assert(m_phase == ADDRESS && m_next_tick == fall);
-	const uint8_t value = register_read(offset);
-	if ((offset & 0xff) == 0xe0 && m_irq_count)
-	{
+	const bool same = held(fall);
+	if (same)
+		offset = m_held_register;
+	if ((offset & 0xff) < 0xe0)
+		refresh(offset & 31);
+	uint8_t value = register_read(offset);
+	if (same)
+		value &= m_wave_bus; // both drive the bus, and a zero wins
+	if ((offset & 0xff) == 0xe0 && m_irq_level && !m_irq_new)
 		m_host_operation = HOST_ACK;
-		m_host_data = m_irq_queue[0];
-	}
 	else if ((offset & 0xff) == 0xe2)
 		m_host_operation = HOST_ADC;
 	advance_ticks(fall);
@@ -380,42 +404,16 @@ void es5503_device::advance_ticks(uint64_t target, bool before_host)
 		if (m_phase == ADDRESS && m_next_tick + address_to_sample() <= target &&
 			(!m_adc_tick || m_adc_tick > m_next_tick + address_to_sample()))
 		{
-			if (m_host_operation == HOST_NONE &&
-				m_slot < m_scan_enabled && (m_oscillators[m_slot].control & 1))
+			if (m_host_operation != HOST_NONE)
 			{
-				// A halted oscillator performs no waveform fetch. Its service
-				// still resets M0+H and contributes center level on its channel.
-				// Integrate the preceding DAC hold through this sample edge.
-				oscillator &o = m_oscillators[m_slot];
-				integrate_to(m_next_tick + address_to_sample());
-				m_fetch_control = o.control;
-				m_fetch_volume = o.vol;
-				m_fetch_active = false;
-				if ((o.control & 3) == 3)
-					o.accumulator = 0;
-				m_cstrb = true;
-				m_channel_strobe = o.control >> 4;
-				m_dac_channel = m_channel_strobe & (m_output_channels - 1);
-				m_dac_sample = 0;
-				++m_slot; // refresh slots follow, so this cannot wrap the scan
-				m_next_tick += 8 * uint64_t(m_clock_divider);
-				continue;
+				integrate_to(m_next_tick);
+				commit_host();
 			}
-			integrate_to(m_next_tick);
-			m_cstrb = false;
-			commit_host();
 			address_phase();
-			m_phase = CHANNEL;
-			m_channel_strobe = (m_slot < m_scan_enabled) ? m_fetch_control >> 4 : 15;
 			integrate_to(m_next_tick + address_to_sample());
-			m_phase = SAMPLE;
+			m_channel_strobe = (m_slot < REFRESH) ? m_fetch_control >> 4 : 15;
 			sample_phase();
-			if (++m_slot == m_scan_enabled + 2)
-			{
-				m_slot = 0;
-				m_scan_enabled = m_oscsenabled;
-			}
-			m_phase = ADDRESS;
+			next_slot();
 			m_next_tick += 8 * uint64_t(m_clock_divider);
 			continue;
 		}
@@ -423,26 +421,19 @@ void es5503_device::advance_ticks(uint64_t target, bool before_host)
 		switch (m_phase)
 		{
 		case ADDRESS:
-			m_cstrb = false;
 			commit_host();
 			address_phase();
 			m_phase = CHANNEL;
 			m_next_tick += 2 * uint64_t(m_clock_divider) + m_q_rise_delay - m_e_fall_delay;
 			break;
 		case CHANNEL:
-			m_channel_strobe = (m_slot < m_scan_enabled) ? m_fetch_control >> 4 : 15;
+			m_channel_strobe = (m_slot < REFRESH) ? m_fetch_control >> 4 : 15;
 			m_phase = SAMPLE;
 			m_next_tick += 2 * uint64_t(m_clock_divider) + m_e_rise_delay - m_q_rise_delay;
 			break;
 		case SAMPLE:
 			sample_phase();
-			if (++m_slot == m_scan_enabled + 2)
-			{
-				m_slot = 0;
-				// Mid-scan enable changes are unspecified. Keep both refresh
-				// slots, and apply the new limit to the following scan.
-				m_scan_enabled = m_oscsenabled;
-			}
+			next_slot();
 			m_phase = ADDRESS;
 			m_next_tick += 4 * uint64_t(m_clock_divider) + m_e_fall_delay - m_e_rise_delay;
 			break;
@@ -451,116 +442,166 @@ void es5503_device::advance_ticks(uint64_t target, bool before_host)
 	integrate_to(target);
 }
 
+void es5503_device::next_slot()
+{
+	// Scan end is a test for equality. When the count falls below the present
+	// voice, the test misses it and that scan goes on to voice 31.
+	if (m_scan_jump)
+	{
+		m_scan_jump = false;
+		m_slot = (m_slot | 0x15) + 1; // 32 is the first refresh slot
+	}
+	else if (m_slot == m_oscsenabled - 1 || m_slot == REFRESH - 1)
+		m_slot = REFRESH;
+	else if (m_slot == REFRESH + 1)
+		m_slot = 0;
+	else
+		++m_slot;
+}
+
+int es5503_device::slots_until(uint8_t osc) const
+{
+	if (m_slot >= REFRESH)
+		return osc < m_oscsenabled ? REFRESH + 2 - m_slot + osc : -1;
+	const int end = m_slot < m_oscsenabled ? m_oscsenabled : REFRESH;
+	if (osc >= m_slot && osc < end)
+		return osc - m_slot;
+	return osc < m_oscsenabled ? end + 2 - m_slot + osc : -1;
+}
+
+void es5503_device::refresh(uint8_t osc)
+{
+	oscillator &o = m_oscillators[osc];
+	const uint64_t age = m_tick - o.refreshed;
+	o.refreshed = m_tick;
+	if (age < m_input_clock)
+		return;
+
+	// Both a ROM 01 and a ROM 03 machine request an interrupt after two seconds.
+	if (o.control & 8)
+		o.irqpend = true;
+
+	// Bits fade to one at different times. A ROM 01 machine loses every register in
+	// about 1.5 seconds. On a ROM 03 machine one of eight control registers had
+	// changed after two seconds, from $F1 to $F3.
+	const uint64_t spread = m_late_chip ? uint64_t(m_input_clock) * 16 : m_input_clock / 2;
+	unsigned cell = osc * 48;
+	auto fade = [this, &cell, age, spread](unsigned value, unsigned bits)
+	{
+		for (unsigned bit = 0; bit < bits; ++bit, ++cell)
+			if (age >= m_input_clock + spread * (cell * 205 % 256) / 256)
+				value |= 1U << bit;
+		return value;
+	};
+	o.control = fade(o.control, 8);
+	o.freq = fade(o.freq, 16);
+	o.vol = fade(o.vol, 8);
+	o.data = fade(o.data, 8);
+	o.wavetblpointer = fade(o.wavetblpointer >> 8, 9) << 8;
+	o.wavetblsize = fade(o.wavetblsize, 3);
+	o.resolution = fade(o.resolution, 3);
+}
+
+uint32_t es5503_device::wave_address(const oscillator &o) const
+{
+	const uint32_t index_mask = (1U << (8 + o.wavetblsize)) - 1;
+	return (o.wavetblpointer & ~index_mask) | ((o.accumulator >> (9 + o.resolution - o.wavetblsize)) & index_mask);
+}
+
 void es5503_device::address_phase()
 {
-	m_fetch_active = false;
-	if (m_slot >= m_scan_enabled)
+	m_irq_new = false;
+	if (m_slot >= REFRESH)
 		return;
-	oscillator &o = m_oscillators[m_slot];
+	refresh(m_slot);
+	const oscillator &o = m_oscillators[m_slot];
 	m_fetch_control = o.control;
 	m_fetch_volume = o.vol;
-	// CPU halt reset is performed at this oscillator's own service. The
-	// documentation gives M0*H, but not the CPU-write-to-reset latency.
-	if ((o.control & 3) == 3)
-		o.accumulator = 0;
+	// Apple's ERS forms the address from the new sum, but the chip reads the
+	// byte first and adds after: DATA of a voice halted while it runs still
+	// moves on by one byte, and a one-shot halted by a zero reads past it.
+	m_fetch_address = wave_address(o);
 	if (o.control & 1)
 	{
+		m_fetch_carry = false;
+		m_fetch_accumulator = (o.control & 2) ? 0 : o.accumulator;
 		return;
 	}
-
-	m_fetch_active = true;
-	const uint32_t index_mask = (1U << (8 + o.wavetblsize)) - 1;
-	const unsigned shift = 9 + o.resolution - o.wavetblsize;
-	const uint32_t cycle_mask = (1U << (17 + o.resolution)) - 1;
-	// Carry out of the selected accumulator window marks a cycle. The
-	// sheets do not specify a level test of previously set upper bits.
-	m_fetch_carry = ((o.accumulator & cycle_mask) + o.freq) > cycle_mask;
+	// A carry out of the address bits ends the wave. Unselected upper bits
+	// stay in the accumulator.
+	const uint32_t cycle = 1U << (17 + o.resolution);
+	m_fetch_carry = (o.accumulator & (cycle - 1)) + o.freq >= cycle;
 	m_fetch_accumulator = (o.accumulator + o.freq) & 0xffffff;
-	m_fetch_address = (o.wavetblpointer & ~index_mask)
-		| ((m_fetch_accumulator >> shift) & index_mask);
 }
 
 void es5503_device::sample_phase()
 {
-	if (m_slot >= m_scan_enabled)
+	if (m_slot >= REFRESH)
 	{
 		// The last DAC value is sustained through both refresh slots.
-		// CA and CSTRB are inactive, independently of that analog hold.
-		m_channel_strobe = 15;
-		m_cstrb = false;
+		// CA and CSTRB are inactive, independently of that analog hold,
+		// so a demultiplexer that CSTRB gates gives silence here.
+		if (m_output_channels > 1 && !m_filter_enabled)
+			m_dac_sample = 0;
 		return;
 	}
-	m_cstrb = true;
 	m_dac_channel = (m_fetch_control >> 4) & (m_output_channels - 1);
 	m_dac_sample = 0;
-	if (!m_fetch_active)
-	{
-		return;
-	}
+
 	oscillator &o = m_oscillators[m_slot];
+	oscillator &partner = m_oscillators[m_slot ^ 1];
+	const uint8_t mode = (m_fetch_control >> 1) & 3;
+	const bool halted = m_fetch_control & 1;
+	const bool odd = m_slot & 1;
+	const uint8_t data = read_byte(m_fetch_address); // halted voices read too
+	m_wave_bus = data;
+	const bool ended = !data || m_fetch_carry;
+
 	o.accumulator = m_fetch_accumulator;
-	o.data = read_byte(m_fetch_address);
-	const uint8_t mode = (m_fetch_control >> 1) & 3;
-	if (!o.data || m_fetch_carry)
-		complete_oscillator(m_slot, !o.data);
-	// A halted voice contributes center level. In particular, do not play
-	// the wrapped first sample after a one-shot has reached its end.
-	if (!o.data || (o.control & 1))
+	if (data)
 	{
-		return;
+		o.data = data;
+		// A started voice is silent in this slot and plays from its next one.
+		// For an even voice that is a gap of one scan (Technical Note 11). On
+		// a ROM 01 machine two waves of 32 samples repeat every 65 scans.
+		if (halted && o.start)
+			o.control &= ~1;
 	}
-	if (mode == SYNCAM && (m_slot & 1))
+	else
+		o.control |= 1; // a zero never reaches DATA
+	o.start = false;
+	if (m_fetch_carry)
 	{
-		return;
+		if (mode == ONESHOT || mode == SWAP)
+		{
+			o.control |= 1;
+			o.accumulator = 0;
+		}
+		else if (mode == SYNCAM && !odd)
+			o.accumulator = partner.accumulator = 0;
 	}
+	// An odd voice that stays halted in swap mode starts its partner again and
+	// again, so an even one-shot voice repeats.
+	if (mode == SWAP && (m_slot ^ 1) < m_oscsenabled && (ended || (odd && (o.control & 1))))
+		partner.start = true;
+
+	// Only one request shows in $E0 at a time. After a read of $E0, the scan
+	// shows the next one it finds.
+	if (ended && (o.control & 8))
+		o.irqpend = true;
+	if (o.irqpend && !m_irq_level)
+	{
+		m_irq_status = (m_slot << 1) | 0x41;
+		m_irq_level = m_irq_new = true;
+		m_irq_func(1);
+	}
+
+	if (halted || !data || (mode == SYNCAM && odd))
+		return;
 	uint8_t volume = m_fetch_volume;
-	if (m_slot && !(m_slot & 1) && ((m_oscillators[m_slot - 1].control >> 1) & 3) == SYNCAM)
+	if (m_slot && !odd && ((m_oscillators[m_slot - 1].control >> 1) & 3) == SYNCAM)
 		volume = m_oscillators[m_slot - 1].data;
-	m_dac_sample = (int(o.data) - 128) * m_volume_gain[m_volume_knee][volume];
-}
-
-void es5503_device::complete_oscillator(uint8_t osc, bool zero)
-{
-	oscillator &o = m_oscillators[osc];
-	const uint8_t mode = (m_fetch_control >> 1) & 3;
-	if (mode == SYNCAM && !(osc & 1))
-	{
-		o.accumulator = 0;
-		m_oscillators[osc + 1].accumulator = 0;
-	}
-	if (zero || mode == ONESHOT || mode == SWAP)
-		o.control |= 1;
-	if ((o.control & 3) == 3)
-		o.accumulator = 0;
-	if (mode == SWAP)
-		m_oscillators[osc ^ 1].control &= ~1;
-	// Completion is remembered even while interrupt delivery is masked.
-	o.irqpend |= 1;
-	queue_irq(osc);
-}
-
-void es5503_device::queue_irq(uint8_t osc)
-{
-	oscillator &o = m_oscillators[osc];
-	// The FIFO order is explicit in Apple's ERS. One pending entry per
-	// oscillator is a modeling choice; repeated-event depth is unspecified.
-	if ((o.control & 8) && (o.irqpend & 1) && !(o.irqpend & 2))
-	{
-		assert(m_irq_count < 32);
-		m_irq_queue[m_irq_count++] = osc;
-		o.irqpend |= 2;
-		update_irq();
-	}
-}
-
-void es5503_device::update_irq()
-{
-	const bool level = m_irq_count != 0;
-	if (level != m_irq_level)
-	{
-		m_irq_level = level;
-		m_irq_func(level);
-	}
+	m_dac_sample = (int(data) - 128) * m_volume_gain[m_volume_knee][volume];
 }
 
 u8 es5503_device::register_read(uint8_t address) const
@@ -581,7 +622,7 @@ u8 es5503_device::register_read(uint8_t address) const
 	}
 	switch (address)
 	{
-	case 0xe0: return m_irq_count ? (m_irq_queue[0] << 1) | 0x41 : m_irq_last | 0x80;
+	case 0xe0: return m_irq_status | (m_irq_level ? 0 : 0x80);
 	case 0xe1: return ((m_oscsenabled - 1) << 1) | 0xc1;
 	case 0xe2: return m_adc_result;
 	default: return 0xff;
@@ -593,6 +634,7 @@ void es5503_device::register_write(uint8_t address, uint8_t data)
 	if (address < 0xe0)
 	{
 		const uint8_t osc = address & 31;
+		refresh(osc);
 		oscillator &o = m_oscillators[osc];
 		switch (address & 0xe0)
 		{
@@ -607,8 +649,10 @@ void es5503_device::register_write(uint8_t address, uint8_t data)
 			LOGMASKED(LOG_CONTROL, "DOCCTL tick=%llu osc=%u old=%02x data=%02x acc=%06x freq=%04x ptr=%05x size=%u res=%u vol=%u\n",
 					(unsigned long long)m_tick, osc, o.control, data, o.accumulator,
 					o.freq, o.wavetblpointer, o.wavetblsize, o.resolution, o.vol);
+			// A write drops a request that waits for its turn, but not one that $E0
+			// already shows. A CPU halt is not the end of a wave and requests nothing.
 			o.control = data;
-			queue_irq(osc);
+			o.irqpend = false;
 			break;
 		case 0xc0:
 			o.wavetblpointer = (o.wavetblpointer & 0xffff) | ((data & 0x40) << 10);
@@ -618,7 +662,13 @@ void es5503_device::register_write(uint8_t address, uint8_t data)
 		}
 	}
 	else if (address == 0xe1)
-		m_oscsenabled = ((data >> 1) & 31) + 1;
+	{
+		// A new count that arrives as the last voice starts disturbs the voice
+		// counter of a ROM 01 chip: the scan goes on at (last voice | $15) + 1.
+		const uint8_t count = ((data >> 1) & 31) + 1;
+		m_scan_jump = !m_late_chip && count != m_oscsenabled && m_slot == m_oscsenabled - 1;
+		m_oscsenabled = count;
+	}
 }
 
 void es5503_device::commit_host()
@@ -629,14 +679,9 @@ void es5503_device::commit_host()
 		register_write(m_host_address, m_host_data);
 		break;
 	case HOST_ACK:
-		if (m_irq_count && m_irq_queue[0] == m_host_data)
-		{
-			m_irq_last = (m_host_data << 1) | 0x41;
-			m_oscillators[m_host_data].irqpend = 0;
-			--m_irq_count;
-			std::move(m_irq_queue + 1, m_irq_queue + 1 + m_irq_count, m_irq_queue);
-			update_irq();
-		}
+		m_oscillators[(m_irq_status >> 1) & 31].irqpend = false;
+		m_irq_level = false;
+		m_irq_func(0);
 		break;
 	case HOST_ADC:
 		m_adc_tick = m_tick + 26 * 8 * uint64_t(m_clock_divider);
@@ -656,12 +701,11 @@ u8 es5503_device::read(offs_t offset)
 u8 es5503_device::read_at(offs_t offset, attotime time)
 {
 	synchronize_to(time);
+	if ((offset & 0xff) < 0xe0)
+		refresh(offset & 31);
 	const uint8_t value = register_read(offset);
-	if ((offset & 0xff) == 0xe0 && m_irq_count)
-	{
+	if ((offset & 0xff) == 0xe0 && m_irq_level && !m_irq_new)
 		m_host_operation = HOST_ACK;
-		m_host_data = m_irq_queue[0];
-	}
 	else if ((offset & 0xff) == 0xe2)
 		m_host_operation = HOST_ADC;
 	schedule_wakeup();
@@ -696,14 +740,23 @@ void es5503_device::schedule_wakeup()
 		const uint64_t host = m_next_tick + to_host();
 		due = std::min(due, host);
 	}
+	// Only a new request changes the IRQ line without a host access, and none
+	// is shown while the last one waits. A halted voice needs its slot only if
+	// its partner can start it or its next bytes can be zero.
 	const uint64_t sample = m_next_tick + to_sample();
-	const int slots = m_scan_enabled + 2;
-	for (int osc = 0; osc < m_scan_enabled; ++osc)
-		if ((m_oscillators[osc].control & 9) == 8 ||
-			(osc == m_slot && m_phase != ADDRESS && m_fetch_active && (m_fetch_control & 8)))
-			due = std::min(due, sample + ((osc + slots - m_slot) % slots) * 8 * uint64_t(m_clock_divider));
-	if (m_scan_enabled != m_oscsenabled)
-		due = std::min(due, sample + (slots - m_slot - 1) * 8 * uint64_t(m_clock_divider));
+	if (m_scan_jump)
+		due = std::min(due, sample); // the order of the voices is known after this slot
+	for (int osc = 0; osc < 32 && !m_irq_level; ++osc)
+	{
+		const oscillator &o = m_oscillators[osc];
+		const int slots = ((o.control & 8) || faded(o)) ? slots_until(osc) : -1;
+		if (slots < 0)
+			continue;
+		const bool idle = (o.control & 1) && !o.irqpend && !faded(o) && !o.start && ((m_oscillators[osc ^ 1].control >> 1) & 3) != SWAP &&
+			(!(o.control & 2) || !o.accumulator) && read_byte(wave_address(o));
+		if (!idle)
+			due = std::min(due, sample + slots * 8 * uint64_t(m_clock_divider));
+	}
 	if (due == ~uint64_t(0))
 		m_timer->adjust(attotime::never);
 	else
