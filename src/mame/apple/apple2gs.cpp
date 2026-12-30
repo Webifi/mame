@@ -501,37 +501,47 @@ private:
 
 	bool m_last_speed = false;
 
-	// Sound GLU: one bidirectional holding latch, no CPU ready connection.
-	// Host work uses DOC E-high. The register sample at E-fall and the
-	// following data hold are separate events on the DOC's shared clock.
+	// Sound GLU: a CPU access leaves one request, and the CPU never waits for it.
+	// A transfer runs in the half of a DOC slot in which the DOC's E clock is high.
+	// No document shows the inside of the GLU. These times, in ns from the rise of E,
+	// are bus events that agree with the ROM 01 limits of Ian Brumby's DOCGRADE disk.
+	//   COMMIT: before the rise, /RAS falls for the DOC's fetch. A later request gets the next slot.
+	//   ROW:    DOC setup time, 350 ns before E falls. Low pointer byte, data byte and mode are fixed.
+	//   COLUMN: one DOC clock later. High pointer byte is fixed.
+	//   END:    a 150 ns RAM has its data ready. Pointer moves, and a new request can start.
+	static constexpr unsigned SNDGLU_COMMIT = 317;
+	static constexpr unsigned SNDGLU_ROW = 210;
+	static constexpr unsigned SNDGLU_COLUMN = 350;
+	static constexpr unsigned SNDGLU_END = 396;
 	u8 m_sndglu_ctrl = 0x0f;
 	u16 m_sndglu_addr = 0;
 	int m_sndglu_dummy_read = 0;
-	attotime m_sndglu_busy_until;
-	attotime m_sndglu_transfer_at, m_sndglu_host_rise;
+	attotime m_sndglu_busy_until, m_sndglu_host_rise;
 	u64 m_sndglu_host_fall = 0;
-	bool m_sndglu_landed = false, m_sndglu_addr_locked = false;
+	u8 m_sndglu_strobes = 0; // 1: low pointer byte taken, 2: both taken
 	u16 m_sndglu_lock_addr = 0;
 	bool m_snd_demux = false;
 	bool m_sndglu_pending = false;
 	bool m_sndglu_pend_read = false;
 	bool m_sndglu_pend_ram = false;
 	bool m_sndglu_pend_auto = false;
+	bool m_sndglu_pend_fetch = false; // a late write left the DOC's fetch in the read latch
+	bool m_sndglu_pend_lost = false;
 	u16 m_sndglu_pend_addr = 0;
 	u8 m_sndglu_pend_data = 0;
 	emu_timer *m_sndglu_timer = nullptr;
 	attotime sndglu_now() const;
+	attotime sndglu_read_time() const;
 	u64 sndglu_slot() const;
 
 	static u64 sndglu_slot_len(u64 slot) { return (slot % BT_LINE == 64 * BT_MEGA) ? BT_MEGA_LAST : BT_MEGA; }
 	attotime bt_at(u64 t) const;
 	bool sndglu_service();
 	bool sndglu_service(attotime time);
+	bool sound_idle_access(u32 address);
 	void sndglu_ctrl_write(u8 data);
 	void sndglu_arm(bool is_read, u8 data, attotime request);
-	void sndglu_merge(bool is_read, attotime request);
-	void sndglu_set_deadline();
-	void sndglu_schedule();
+	u8 sndglu_reg_read();
 	void sndglu_reg_write(u8 data);
 	void sndglu_commit();
 	// $C03D register write judged at the bus time bt_access computes (the
@@ -1223,6 +1233,7 @@ void apple2gs_state::machine_start()
 	m_a2bus->set_m2b0_slot_mask(m_is_rom3 ? 0x7e : 0x08);
 	m_maincpu->set_bus_hook(m_mega_observe ? g65816_device::bus_hook_delegate(&apple2gs_state::mega_observed_access, this) :
 											 g65816_device::bus_hook_delegate(&apple2gs_state::bt_access, this));
+	m_maincpu->set_idle_access(g65816_device::idle_access_delegate(&apple2gs_state::sound_idle_access, this));
 	if (m_mega_observe)
 		m_a2bus->set_dma_observer([this](u32 address, bool read, u8 &data)
 		{
@@ -1369,16 +1380,16 @@ void apple2gs_state::machine_start()
 	save_item(NAME(m_sndglu_addr));
 	save_item(NAME(m_sndglu_dummy_read));
 	save_item(NAME(m_sndglu_busy_until));
-	save_item(NAME(m_sndglu_transfer_at));
 	save_item(NAME(m_sndglu_host_rise));
 	save_item(NAME(m_sndglu_host_fall));
-	save_item(NAME(m_sndglu_landed));
-	save_item(NAME(m_sndglu_addr_locked));
+	save_item(NAME(m_sndglu_strobes));
 	save_item(NAME(m_sndglu_lock_addr));
 	save_item(NAME(m_sndglu_pending));
 	save_item(NAME(m_sndglu_pend_read));
 	save_item(NAME(m_sndglu_pend_ram));
 	save_item(NAME(m_sndglu_pend_auto));
+	save_item(NAME(m_sndglu_pend_fetch));
+	save_item(NAME(m_sndglu_pend_lost));
 	save_item(NAME(m_sndglu_pend_addr));
 	save_item(NAME(m_sndglu_pend_data));
 	save_item(NAME(m_last_speed));
@@ -1779,12 +1790,6 @@ void apple2gs_state::machine_reset()
 	m_sndglu_dummy_read = 0;
 	m_sndglu_busy_until = attotime::zero;
 	m_sndglu_pending = false;
-	m_sndglu_pend_read = false;
-	m_sndglu_landed = m_sndglu_addr_locked = false;
-	m_sndglu_pend_ram = false;
-	m_sndglu_pend_auto = false;
-	m_sndglu_pend_addr = 0;
-	m_sndglu_pend_data = 0;
 	m_sndglu_timer->adjust(attotime::never);
 	if (m_trace) m_trace->reset();
 	m_snd_demux = ioport("snd_demux")->read() != 0;
@@ -4476,7 +4481,12 @@ int apple2gs_state::bt_access(u32 address, int type, u8 &data)
 	if (m_bt_mode == BT_OFF)
 	{
 		if (type == g65816_device::BUS_OPCODE)
+		{
 			m_zip_repsep_pending = false;
+			m_bt_istart = u64(m_maincpu->local_time().as_double() * double(BT_PER_SEC));
+			m_bt_idx = 0;
+		}
+		m_bt_idx++;
 		return 0;
 	}
 
@@ -5147,15 +5157,18 @@ attotime apple2gs_state::bt_at(u64 t) const
 	return attotime(secs, attoseconds_t(double(rem) * (double(ATTOSECONDS_PER_SECOND) / double(BT_PER_SEC))));
 }
 
-// SlotMaker selects the GLU during the CPU half of a Mega II cycle.
-// Writes close at select end; data reads request at select start and sample
-// at select end. The exact internal select delay is not published.
 u64 apple2gs_state::sndglu_slot() const
 {
 	if (m_snd_force_on)
 		return m_snd_slot;
 	if (m_bt_mode == BT_OFF)
-		return u64(machine().time().as_double() * double(BT_PER_SEC));
+	{
+		// At 1 MHz each access of the instruction takes one Mega II cycle.
+		u64 slot = bt_mega_start(m_bt_istart);
+		for (u64 n = 0; n < m_bt_idx; ++n)
+			slot += sndglu_slot_len(slot);
+		return slot;
+	}
 	const u64 t = m_bt_istart + m_bt_idx * m_bt_cycle + m_bt_istall;
 	return bt_mega_start(std::max(t, m_bt_busfree));
 }
@@ -5164,6 +5177,30 @@ attotime apple2gs_state::sndglu_now() const
 {
 	const u64 slot = sndglu_slot();
 	return bt_at(slot + sndglu_slot_len(slot));
+}
+
+// On a ROM 01 machine a read of $C03D makes its request at the end of the Mega II
+// cycle, as a write does. On a ROM 03 machine nothing that the CPU does in the
+// next cycle can change the read (three DOCGRADE runs by Geoff Pursell), so its
+// request comes at least 0.8 us earlier, most likely at the start of the cycle.
+attotime apple2gs_state::sndglu_read_time() const
+{
+	return m_is_rom3 ? bt_at(sndglu_slot()) : sndglu_now();
+}
+
+// DOCGRADE's MVN test shows that a 65C816 idle cycle (VDA=VPA=0) at an I/O address
+// is a normal access for the board. Only the speaker bit and the Sound GLU get these
+// cycles here. A TransWarp GS passes them on; twgs_internal() does that when the
+// decoded card logic runs. AppleSqueezer core 14, the one modelled here, holds them
+// back. No document tells what a ZipGS does; the ZipGS modelled here holds them back.
+bool apple2gs_state::sound_idle_access(u32 address)
+{
+	if ((address & 0xffff) != 0xc030 && (address & 0xfffc) != 0xc03c)
+		return false;
+	if (m_as_model || (m_accel_present && (!m_twgs || m_twgs_kernel_on)))
+		return false;
+	const u8 bank = address >> 16;
+	return (bank & 0xfe) == 0xe0 || (bank < 2 && !BIT(m_shadow, 6));
 }
 
 bool apple2gs_state::sndglu_service()
@@ -5177,37 +5214,22 @@ bool apple2gs_state::sndglu_service(attotime time)
 		return false;
 	if (machine().side_effects_disabled())
 		return time < m_sndglu_busy_until;
-	// Lock address before any later CPU pointer store, then sample the
-	// transfer, then release busy. Timer dispatch may be later than all three.
-	if (!m_sndglu_addr_locked && time >= m_sndglu_host_rise + attotime::from_nsec(210))
+	// Take the pointer bytes at their strobes, before a later CPU store changes them.
+	if (m_sndglu_strobes < 1 && time >= m_sndglu_host_rise + attotime::from_nsec(SNDGLU_ROW))
 	{
-		m_sndglu_lock_addr = m_sndglu_addr;
-		m_sndglu_addr_locked = true;
+		m_sndglu_lock_addr = m_sndglu_addr & 0xff;
+		m_sndglu_strobes = 1;
 	}
-	if (!m_sndglu_landed && m_sndglu_transfer_at <= time)
+	if (m_sndglu_strobes < 2 && time >= m_sndglu_host_rise + attotime::from_nsec(SNDGLU_COLUMN))
+	{
+		m_sndglu_lock_addr |= m_sndglu_addr & 0xff00;
+		m_sndglu_strobes = 2;
+	}
+	if (time >= m_sndglu_busy_until)
 		sndglu_commit();
-	if (m_sndglu_pending && m_sndglu_busy_until <= time)
-		m_sndglu_pending = false;
-	sndglu_schedule();
 	return m_sndglu_pending;
 }
 
-void apple2gs_state::sndglu_schedule()
-{
-	if (!m_sndglu_pending)
-		m_sndglu_timer->adjust(attotime::never);
-	else
-	{
-		const attotime next = m_sndglu_landed ? m_sndglu_busy_until : m_sndglu_transfer_at;
-		const attotime left = next - machine().time();
-		m_sndglu_timer->adjust(left < attotime::zero ? attotime::zero : left);
-	}
-}
-
-// One request flag, one byte for writes and one read latch: a write leaves the
-// last byte read in place. These internal selection rules are inferred from the
-// board wiring, the paired NinjaTracker sequences and Ian Brumby's DOCGRADE
-// disk; they are not a recovered GLU netlist.
 void apple2gs_state::sndglu_ctrl_write(u8 data)
 {
 	const attotime now = sndglu_now();
@@ -5215,60 +5237,33 @@ void apple2gs_state::sndglu_ctrl_write(u8 data)
 	if (m_trace)
 		m_trace->sndglu_log_access(12, false, data);
 	m_sndglu_ctrl = data & 0x7f;
-	if (!(m_sndglu_ctrl & 0x40))
-		m_sndglu_addr &= 0xff;
-	if (m_sndglu_pending && now + attotime::from_nsec(317) < m_sndglu_host_rise)
+	if (m_sndglu_pending && now < m_sndglu_host_rise + attotime::from_nsec(SNDGLU_ROW))
 	{
-		m_sndglu_pend_ram = BIT(m_sndglu_ctrl, 6);
+		const bool ram = BIT(m_sndglu_ctrl, 6);
+		// A byte for sound RAM is lost when its RAM write has begun and the mode changes to registers.
+		if (m_sndglu_pend_ram && !ram && !m_sndglu_pend_read && now >= m_sndglu_host_rise)
+			m_sndglu_pend_lost = true;
+		m_sndglu_pend_ram = ram;
 		m_sndglu_pend_auto = BIT(m_sndglu_ctrl, 5);
-		sndglu_set_deadline();
 	}
 	sndglu_apply_vca();
 }
 
 void apple2gs_state::sndglu_arm(bool is_read, u8 data, attotime request)
 {
-	// Selected candidate: commit at the preceding DOC fetch /RAS fall,
-	// about 317 ns before E-rise. The published register/RAM pair failure
-	// constrains this edge but does not uniquely identify the internal gate.
-	const auto host = m_doc->host_cycle(request + attotime::from_nsec(317));
+	const auto host = m_doc->host_cycle(request + attotime::from_nsec(SNDGLU_COMMIT));
 	m_sndglu_host_rise = m_doc->clock_time(host.rise);
 	m_sndglu_host_fall = host.fall;
+	m_sndglu_busy_until = m_sndglu_host_rise + attotime::from_nsec(SNDGLU_END);
 	m_sndglu_pend_read = is_read;
 	m_sndglu_pend_ram = BIT(m_sndglu_ctrl, 6);
 	m_sndglu_pend_auto = BIT(m_sndglu_ctrl, 5);
+	m_sndglu_pend_fetch = m_sndglu_pend_lost = false;
 	m_sndglu_pend_addr = m_sndglu_addr;
 	m_sndglu_pend_data = data;
-	m_sndglu_addr_locked = m_sndglu_landed = false;
+	m_sndglu_strobes = 0;
 	m_sndglu_pending = true;
-	sndglu_set_deadline();
-}
-
-void apple2gs_state::sndglu_set_deadline()
-{
-	if (m_sndglu_pend_ram)
-	{
-		// Early-write hold completion, or worst-case -150 DRAM read data,
-		// using the DOC /RAS and the GLU-generated /CAS (not DOC /CAS).
-		m_sndglu_transfer_at = m_sndglu_host_rise + attotime::from_nsec(m_sndglu_pend_read ? 396 : 366);
-		m_sndglu_busy_until = m_sndglu_transfer_at;
-	}
-	else
-	{
-		m_sndglu_transfer_at = m_doc->clock_time(m_sndglu_host_fall);
-		m_sndglu_busy_until = m_sndglu_transfer_at + attotime::from_nsec(m_sndglu_pend_read ? 0 : 30);
-	}
-	sndglu_schedule();
-}
-
-void apple2gs_state::sndglu_merge(bool is_read, attotime request)
-{
-	if (m_sndglu_landed || request + attotime::from_nsec(317) >= m_sndglu_host_rise)
-		return;
-	m_sndglu_pend_read = is_read;
-	m_sndglu_pend_ram = BIT(m_sndglu_ctrl, 6);
-	m_sndglu_pend_auto = BIT(m_sndglu_ctrl, 5);
-	sndglu_set_deadline();
+	m_sndglu_timer->adjust(std::max(attotime::zero, m_sndglu_busy_until - machine().time()));
 }
 
 void apple2gs_state::sndglu_addr_write(u16 reg, u8 data)
@@ -5282,65 +5277,70 @@ void apple2gs_state::sndglu_addr_write(u16 reg, u8 data)
 		m_sndglu_addr = (m_sndglu_addr & 0xff) | (u16(data) << 8);
 }
 
+u8 apple2gs_state::sndglu_reg_read()
+{
+	const attotime request = sndglu_read_time();
+	const bool busy = sndglu_service(request);
+	if (m_trace)
+		m_trace->sndglu_log_access(13, true, 0, m_sndglu_dummy_read);
+	const u8 value = m_sndglu_dummy_read;
+	if (!busy)
+		sndglu_arm(true, 0, request);
+	else if (!m_sndglu_pend_read && request < m_sndglu_host_rise + attotime::from_nsec(m_sndglu_pend_ram ? SNDGLU_ROW : 0))
+		m_sndglu_pend_read = true; // takes the place of a write that has not begun
+	return value;
+}
+
 void apple2gs_state::sndglu_reg_write(u8 data)
 {
 	const attotime now = sndglu_now();
 	const bool busy = sndglu_service(now);
 	if (m_trace)
 		m_trace->sndglu_log_access(13, false, data);
-	if (busy)
+	if (!busy)
+		sndglu_arm(false, data, now);
+	else if (now < m_sndglu_host_rise + attotime::from_nsec(SNDGLU_ROW))
 	{
-		if (!m_sndglu_landed)
-		{
-			if (m_trace) m_trace->emit("Sound GLU busy: holding byte %02x for %04x replaced by %02x\n", m_sndglu_pend_data, m_sndglu_pend_addr, data);
-			if (m_trace) m_trace->sndglu_tally(m_sndglu_pend_addr, false);
-		}
+		// This byte takes the place of the access that waits. If the slot already
+		// belongs to a read, the read latch opens and keeps what the DOC fetched.
+		if (m_sndglu_pend_read)
+			m_sndglu_pend_fetch = now + attotime::from_nsec(SNDGLU_COMMIT) >= m_sndglu_host_rise;
+		m_sndglu_pend_read = false;
 		m_sndglu_pend_data = data;
-		sndglu_merge(false, now);
-		return;
 	}
-	sndglu_arm(false, data, now);
 }
 
 void apple2gs_state::sndglu_commit()
 {
-	if (!m_sndglu_pending || m_sndglu_landed)
+	m_sndglu_pending = false;
+	const u16 addr = m_sndglu_lock_addr;
+	if (m_sndglu_pend_lost)
 		return;
-	m_sndglu_landed = true;
-	// A pointer change can redirect only before the sound-side address
-	// has been established; it cannot retroactively change a sampled byte.
-	const u16 addr = m_sndglu_addr_locked ? m_sndglu_lock_addr : m_sndglu_addr;
-	if (!m_sndglu_pend_read && (addr != m_sndglu_pend_addr))
-		if (m_trace) m_trace->emit("Sound GLU redirect: %02x for %04x went to %04x\n", m_sndglu_pend_data, m_sndglu_pend_addr, addr);
-	if (m_sndglu_pend_read)
+	m_doc->synchronize_to(m_sndglu_busy_until);
+	if (m_sndglu_pend_fetch)
+		m_sndglu_dummy_read = m_doc->wave_bus();
+	if (m_sndglu_pend_ram)
 	{
-		if (m_sndglu_pend_ram)
-		{
-			m_doc->synchronize_to(m_sndglu_transfer_at);
+		if (m_sndglu_pend_read)
 			m_sndglu_dummy_read = m_docram[addr];
-		}
 		else
-			m_sndglu_dummy_read = m_doc->read_latched(addr, m_sndglu_host_fall);
+		{
+			m_docram[addr] = m_sndglu_pend_data;
+			if (!m_sndglu_pend_data)
+				m_doc->schedule_wakeup();
+			if (m_trace) ++m_trace->m_glu_ram;
+		}
 	}
-	else if (m_sndglu_pend_ram)
-	{
-		m_doc->synchronize_to(m_sndglu_transfer_at);
-		m_docram[addr] = m_sndglu_pend_data;
-		if (!m_sndglu_pend_data)
-			m_doc->schedule_wakeup();
-		if (m_trace) ++m_trace->m_glu_ram;
-	}
+	else if (m_sndglu_pend_read)
+		m_sndglu_dummy_read = m_doc->read_latched(addr, m_sndglu_host_fall);
 	else
 	{
 		m_doc->write_latched(addr, m_sndglu_pend_data, m_sndglu_host_fall);
 		if (m_trace) m_trace->sndglu_tally(addr, true);
 	}
-	// The pointer increments only if the CPU has not stored a new address
-	// since this transfer was accepted. A store to $C03E/$C03F replaces
-	// the pointer; the completing cycle must not add one to that new value.
+	// A pointer that the CPU stored during the transfer stays as stored.
 	if (m_sndglu_pend_auto && m_sndglu_addr == m_sndglu_pend_addr)
-		m_sndglu_addr = (addr + 1) & 0xffff;
-
+		++m_sndglu_addr;
 }
 
 TIMER_CALLBACK_MEMBER(apple2gs_state::sndglu_commit_cb)
@@ -5737,27 +5737,10 @@ u8 apple2gs_state::c000_r(offs_t offset)
 			}
 			// Real ROM 1 hardware test, upstream #15626: the volume nibble
 			// is write-only and bits 0-4 all read as ones.
-			return (m_sndglu_ctrl & 0x60) | 0x1f | ((m_sndglu_pending && sndglu_now() < m_sndglu_busy_until) ? 0x80 : 0);
+			return (m_sndglu_ctrl & 0x60) | 0x1f | (m_sndglu_pending ? 0x80 : 0);
 
 		case 0x3d:  // SOUNDDATA
-		{
-			if (machine().side_effects_disabled())
-				return m_sndglu_dummy_read;
-			const u64 slot = sndglu_slot();
-			// The stretched cycle adds two clocks in PH0-high (Kruszyna's
-			// measured FPI timing); selection still starts seven clocks in.
-			const attotime request = bt_at(slot + 7 * BT_CLK);
-			const attotime sample = bt_at(slot + sndglu_slot_len(slot));
-			const bool busy = sndglu_service(request);
-			if (m_trace)
-				m_trace->sndglu_log_access(13, true, 0, m_sndglu_dummy_read);
-			if (busy)
-				sndglu_merge(true, request);
-			else
-				sndglu_arm(true, 0, request);
-			sndglu_service(sample);
-			return m_sndglu_dummy_read;
-		}
+			return machine().side_effects_disabled() ? m_sndglu_dummy_read : sndglu_reg_read();
 
 		case 0x3e:  // SOUNDADRL
 			sndglu_service();

@@ -886,7 +886,7 @@ unsigned g65816_device::EA_DY()    {unsigned tmp=EA_D(); internal_read(REGISTER_
 // the effective page and bank are presented on the following data cycle.
 void g65816_device::indexed_internal(unsigned base, unsigned index)
 {
-	if (!m_internal_hook.isnull())
+	if (!m_internal_hook.isnull() || !m_idle_access.isnull())
 	{
 		const unsigned address = (base & 0xffff00) | ((base + index) & 0xff);
 		internal_read(address);
@@ -1055,8 +1055,16 @@ void g65816_device::internal_cycle(unsigned address, int type, u8 data)
 	// Preserve the owner's bus-accounting order. Models without internal
 	// bus callbacks account those clocks at instruction end; only their
 	// external accesses are scheduler rendezvous points.
-	if (m_internal_hook.isnull()) return;
 	address &= 0xffffff;
+	if (!m_idle_access.isnull() && type != BUS_INTERRUPT && m_idle_access(address))
+	{
+		if (type == BUS_INTERNAL_WRITE)
+			g65816i_write_8_normal(address, data);
+		else
+			g65816i_read_8_normal(address);
+		return;
+	}
+	if (m_internal_hook.isnull()) return;
 	const u64 cycles = m_waitable ? total_cycles() : 0;
 	if (m_waitable && replay_access(address, type, data)) return;
 	if (!m_internal_hook.isnull()) CLOCKS -= m_internal_hook(address, type, data);

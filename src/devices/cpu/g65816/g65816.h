@@ -60,6 +60,9 @@ public:
 	// an observer returns only additional clocks caused by the external bus.
 	using internal_hook_delegate = delegate<int (u32 address, int type, u8 data)>;
 	void set_internal_hook(internal_hook_delegate hook) { m_internal_hook = std::move(hook); }
+	// Selects idle cycles (VDA=VPA=0) that the motherboard decodes as an access.
+	using idle_access_delegate = delegate<bool (u32 address)>;
+	void set_idle_access(idle_access_delegate filter) { m_idle_access = std::move(filter); }
 	// The motherboard may drive a read at completion (after bus arbitration).
 	using bus_hook_delegate = delegate<int (u32 address, int type, u8 &data)>;
 	// An optional external cache can satisfy a transfer before the address space is accessed.
@@ -333,6 +336,7 @@ protected:
 	int m_ICount;
 	bus_hook_delegate m_bus_hook;
 	internal_hook_delegate m_internal_hook;
+	idle_access_delegate m_idle_access;
 	memory_hook_delegate m_memory_hook;
 	data_hook_delegate m_data_hook;
 	cached_access_delegate m_cached_access;
