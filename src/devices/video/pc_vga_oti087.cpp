@@ -2603,5 +2603,8 @@ attotime oak_oti087_vga_device::time_until_crtc_pos(int y, int x) const
 {
 	int const width = m_screen->width(), total = width * m_screen->height();
 	int const position = (y * width + x - m_crtc_origin + total) % total;
-	return m_screen->time_until_pos(position / width, position % width);
+	attotime const next = m_screen->time_until_pos(position / width, position % width);
+	// time_until_pos() gives the next frame for a position less than half a pixel
+	// ahead, so a register write just before an event would delay it by a frame.
+	return next > m_screen->frame_period() ? next - m_screen->frame_period() : next;
 }
