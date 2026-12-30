@@ -29,8 +29,9 @@ public:
 		m_filter_enabled = true;
 	}
 	void set_output_filter_enabled(bool enabled) { m_filter_enabled = enabled && m_filter_mode_count; }
-	// Select the optional fitted WVREF diode model; false uses linear volume.
-	void set_volume_knee(bool knee) { m_volume_knee = knee; }
+	// DAC levels measured on Apple IIgs boards, whose volume op-amp drives WVREF
+	// through a diode. Without this the volume is the linear law of the data sheet.
+	void set_iigs_dac(bool iigs) { m_iigs_dac = iigs; }
 	// DOC of a ROM 03 Apple IIgs. Its registers fade later than on a ROM 01 machine,
 	// and a new voice count never makes the scan jump.
 	void set_late_chip(bool late) { m_late_chip = late; }
@@ -126,6 +127,7 @@ private:
 	uint64_t m_adc_tick = 0;
 
 	int32_t m_dac_sample = 0;
+	int32_t m_dac_carry = 0; // what the volume of the last slot adds to this one
 	uint8_t m_dac_channel = 0;
 	int64_t m_audio_sum[16]{};
 	uint64_t m_audio_clocks = 0;
@@ -144,13 +146,16 @@ private:
 	uint64_t m_filter_tick = 0;
 	int32_t m_filter_sample = 0;
 
-	// Effective volume of each register value, with VOLUME_BITS fraction bits.
-	// Index 0 is the linear data sheet law; index 1 is the optional diode fit
-	// described by fill_knee_gain(), not a calibration for every IIgs board.
-	static constexpr unsigned VOLUME_BITS = 14;
-	static constexpr double VOLUME_UNIT = 1 << VOLUME_BITS;
-	int32_t m_volume_gain[2][256]{};
-	bool m_volume_knee = false;
+	// DAC output for each volume and data byte, [volume * 256 + data], where a
+	// linear DAC gives (data - 128) * volume. VOLUME_UNIT keeps the fraction.
+	static constexpr double VOLUME_UNIT = 1 << 14;
+	std::vector<int32_t> m_dac_level;
+	int32_t m_volume_carry[256]{};
+	bool m_iigs_dac = false;
+	// On an IIgs the last enabled voice plays 10.1 dB above the others: 3.2 of
+	// their slots, where its own slot and both refresh slots are 3. A new level
+	// probably loses a tenth of its slot while it settles; a held one does not.
+	static constexpr double IIGS_HOLD = 1.1;
 
 	TIMER_CALLBACK_MEMBER(wakeup);
 	void synchronize();

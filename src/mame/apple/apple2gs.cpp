@@ -1789,7 +1789,6 @@ void apple2gs_state::machine_reset()
 	if (m_trace) m_trace->reset();
 	m_snd_demux = ioport("snd_demux")->read() != 0;
 	m_doc->set_output_filter_enabled(!m_snd_demux);
-	m_doc->set_volume_knee(ioport("doc_volume_law")->read() != 0);
 	m_snd_vca = -1.0f;
 	sndglu_apply_vca();
 
@@ -8081,11 +8080,6 @@ INPUT_PORTS_START( apple2gs )
 	PORT_CONFSETTING(0x00, "Off (stock mono)")
 	PORT_CONFSETTING(0x01, "On (even right, odd left)")
 
-	PORT_START("doc_volume_law")
-	PORT_CONFNAME(0x01, 0x00, "DOC volume law")
-	PORT_CONFSETTING(0x00, "Linear (data sheet)")
-	PORT_CONFSETTING(0x01, "Knee fitted to one real IIgs (test)")
-
 	PORT_START("ram_start")
 	PORT_CONFNAME(0x07, 0x05, "Power-on RAM contents")
 	PORT_CONFSETTING(0x00, "All zeroes")
@@ -8348,6 +8342,7 @@ void apple2gs_state::apple2gs(machine_config &config)
 	m_doc->set_clock_fraction(945'000'000U, 132, 66);
 	m_doc->set_late_chip(true);
 	m_doc->set_channels(2);
+	m_doc->set_iigs_dac(true);
 	// ROM03 sound sheet 8: SR51/SR2/SR15=15k, SC24=1.5nF, SC15=3.9nF,
 	// SC14=220pF; SR16/SR43=10k, SC17=3.9nF, SC16=560pF. Including
 	// the loading between stages, H(s)=1/((1+3.24e-5*s+5.346e-10*s^2+

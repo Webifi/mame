@@ -6,8 +6,9 @@
  * References: Ensoniq 5503 specification pp. 9-16, 19, 22; ICS1261
  * specification pp. 2-5, 11-12; Apple DOC ERS (25 June 1986) pp. 2, 4,
  * 6-9; Apple IIgs Technical Note 11; Cortland Sound ERS pp. 5-6.
- * Swap timing is from a recording of a ROM 01 machine,
- * https://github.com/virtualwebber/Cortland-Emulator (SoundAccuracy.md).
+ * IIgs levels and swap timing are from recordings of a ROM 01 machine,
+ * https://github.com/virtualwebber/Cortland-Emulator (SoundAccuracy.md),
+ * and of a second machine through an Audio Animator stereo card.
  * Fetch, halt, swap, scan end and interrupt rules that the sheets leave open
  * follow Ian Brumby's DOCGRADE test disk, with results from real machines in
  * https://github.com/jawaidbazyar2/gssquared (Docs/DOCGRADE.md).
@@ -31,6 +32,12 @@
 #include "emu.h"
 #include "es5503.h"
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <numbers>
+#include <utility>
+
 #define LOG_CONTROL (1U << 1)
 #include "logmacro.h"
 
@@ -38,32 +45,73 @@ DEFINE_DEVICE_TYPE(ES5503, es5503_device, "es5503", "Ensoniq ES5503")
 
 namespace {
 
-// Optional model of the IIgs WVREF path: volume op-amp output V = 5 V * D / 256
-// drives a 1N914 in series with 1 kOhm to ground. The modeled waveform-DAC
-// reference is the resistor voltage, so small D lose more than large D.
-// Is and n are fitted to recordings of one IIgs, not measured part parameters
-// or a calibration applicable to every board. Rs is zero
-// and Vt is kT/q at 300 K. gain[D] is the volume that a linear law needs for the
-// same output, 256 * WVREF / 5 V, times unit. The linear law gives D * unit.
-void fill_knee_gain(int32_t (&gain)[256], double unit)
+// Volume that a linear DAC needs for the level an IIgs gives volume register d.
+// Its volume op-amp (5 V * d / 256) drives WVREF through a 1N914 with 1 kOhm to
+// ground. WVREF loses the diode drop, so quiet voices lose most of their level.
+// Is and n fit both recorded machines within 0.4 dB RMS above volume 30.
+double iigs_volume(int d)
 {
-	constexpr double IS = 2.5e-9, N = 1.75, VT = 0.025852, R = 1000.0, VFULL = 5.0;
-	gain[0] = 0;
-	for (int d = 1; d < 256; ++d)
+	constexpr double IS = 5.2e-9, N = 1.9, VT = 0.025852, R = 1000.0, VFULL = 5.0;
+	// I * R + N * VT * ln(1 + I / IS) = V rises with I, so bisect for the current.
+	const double v = VFULL * d / 256;
+	double low = 0.0, high = v / R;
+	for (int step = 0; step < 64; ++step)
 	{
-		// I * R + N * VT * ln(1 + I / IS) = V rises with I, so bisect for the current.
-		const double v = VFULL * d / 256;
-		double low = 0.0, high = v / R;
-		for (int step = 0; step < 64; ++step)
-		{
-			const double mid = (low + high) / 2;
-			if (mid * R + N * VT * std::log1p(mid / IS) > v)
-				high = mid;
-			else
-				low = mid;
-		}
-		gain[d] = int32_t(std::lround(256 * ((low + high) / 2) * R / VFULL * unit));
+		const double mid = (low + high) / 2;
+		if (mid * R + N * VT * std::log1p(mid / IS) > v)
+			high = mid;
+		else
+			low = mid;
 	}
+	return 256 * low * R / VFULL;
+}
+
+// Straight line between the points (x, y), x rising; the end values hold outside.
+double interpolate(const std::pair<double, double> *point, int count, double x)
+{
+	if (x <= point[0].first)
+		return point[0].second;
+	for (int i = 1; i < count; ++i)
+		if (x <= point[i].first)
+			return std::lerp(point[i - 1].second, point[i].second, (x - point[i - 1].first) / (point[i].first - point[i - 1].first));
+	return point[count - 1].second;
+}
+
+// Part of full scale that a playing voice adds to the level of the voice in the
+// next slot: a quiet note is up to 13 dB louder after a loud one. The effect
+// was measured with voice 1 at three volumes and voice 2 at volumes 23 to 79.
+double iigs_volume_carry(int d)
+{
+	static constexpr std::pair<double, double> CARRY[] = { { 0, 0 }, { 63, 0.0085 }, { 127, 0.0195 }, { 255, 0.0202 } };
+	return interpolate(CARRY, std::size(CARRY), d);
+}
+
+// Waveform DAC levels of an IIgs at volume register d, 1.0 per step for a wave
+// of full size. The steps between two bytes are uneven: each one loses a part
+// that depends on the bits that change ($7f to $80 is the worst) and that grows
+// as WVREF falls. A small wave is therefore quieter than its size, mostly at low
+// volume. Both lists are the fit to the ROM 01 recordings.
+void iigs_waveform_levels(int d, double (&level)[256])
+{
+	static constexpr double BIT_LOSS[8] = { 0.03, 0.045, 0.13, 0.254, 0.507, 0.611, 0.8, 1.0 };
+	static constexpr std::pair<double, double> VOLUME_LOSS[] = {
+			{ 1.0 / 255, 0.8 }, { 1.0 / 192, 0.9 }, { 1.0 / 128, 1.2 }, { 1.0 / 96, 1.5 },
+			{ 1.0 / 64, 2.2 }, { 1.0 / 48, 3.2 }, { 1.0 / 32, 5.65 }, { 1.0 / 24, 6.85 } };
+	const double loss = interpolate(VOLUME_LOSS, std::size(VOLUME_LOSS), 1.0 / std::max(d, 1));
+
+	level[0] = 0;
+	for (int data = 1; data < 256; ++data)
+		level[data] = level[data - 1] + 1 - loss * BIT_LOSS[std::countr_zero(unsigned(data))];
+
+	const double center = level[128];
+	double sine = 0;
+	for (int i = 0; i < 1024; ++i)
+	{
+		const double s = std::sin(i * std::numbers::pi / 512);
+		sine += (level[128 + std::lround(127 * s)] - center) * s / (512 * 127);
+	}
+	for (double &l : level)
+		l = (l - center) / sine;
 }
 
 } // anonymous namespace
@@ -90,9 +138,21 @@ void es5503_device::device_start()
 	// Before the first request $E0 names voice 26 on many ROM 01 machines and
 	// voice 7 on the ROM 03 machine that was read.
 	m_irq_status = ((m_late_chip ? 7 : 26) << 1) | 0x41;
-	for (int d = 0; d < 256; ++d)
-		m_volume_gain[0][d] = d << VOLUME_BITS;
-	fill_knee_gain(m_volume_gain[1], VOLUME_UNIT);
+	m_dac_level.resize(256 * 256);
+	for (int volume = 0; volume < 256; ++volume)
+	{
+		double level[256];
+		for (int data = 0; data < 256; ++data)
+			level[data] = data - 128;
+		if (m_iigs_dac)
+		{
+			iigs_waveform_levels(volume, level);
+			m_volume_carry[volume] = std::lround(iigs_volume_carry(volume) * iigs_volume(255) * VOLUME_UNIT);
+		}
+		const double scale = m_iigs_dac ? iigs_volume(volume) : volume;
+		for (int data = 0; data < 256; ++data)
+			m_dac_level[volume * 256 + data] = std::lround(level[data] * scale * VOLUME_UNIT);
+	}
 
 	save_pointer(STRUCT_MEMBER(m_oscillators, freq), 32);
 	save_pointer(STRUCT_MEMBER(m_oscillators, control), 32);
@@ -131,6 +191,7 @@ void es5503_device::device_start()
 	save_item(NAME(m_adc_result));
 	save_item(NAME(m_adc_tick));
 	save_item(NAME(m_dac_sample));
+	save_item(NAME(m_dac_carry));
 	save_item(NAME(m_dac_channel));
 	save_item(NAME(m_audio_sum));
 	save_item(NAME(m_audio_clocks));
@@ -352,7 +413,7 @@ void es5503_device::integrate_to(uint64_t tick)
 		for (int channel = 0; channel < m_output_channels; ++channel)
 		{
 			// Preserve the established 32-oscillator calibration (34 / 8).
-			// The samples carry VOLUME_BITS fraction bits of volume.
+			// VOLUME_UNIT is the scale of the DAC levels.
 			const double sum = m_filter_enabled ? (channel ? 0 : m_filter_sum) : double(m_audio_sum[channel]);
 			output[channel] = m_audio_clocks ? sum * 17.0 / (4.0 * 32768.0 * VOLUME_UNIT * m_audio_clocks) : 0;
 			m_audio_sum[channel] = 0;
@@ -543,10 +604,14 @@ void es5503_device::sample_phase()
 		// so a demultiplexer that CSTRB gates gives silence here.
 		if (m_output_channels > 1 && !m_filter_enabled)
 			m_dac_sample = 0;
+		else if (m_iigs_dac && m_slot == REFRESH)
+			m_dac_sample = std::lround(m_dac_sample * IIGS_HOLD);
 		return;
 	}
 	m_dac_channel = (m_fetch_control >> 4) & (m_output_channels - 1);
 	m_dac_sample = 0;
+	const int32_t carry = m_dac_carry;
+	m_dac_carry = 0;
 
 	oscillator &o = m_oscillators[m_slot];
 	oscillator &partner = m_oscillators[m_slot ^ 1];
@@ -601,7 +666,8 @@ void es5503_device::sample_phase()
 	uint8_t volume = m_fetch_volume;
 	if (m_slot && !odd && ((m_oscillators[m_slot - 1].control >> 1) & 3) == SYNCAM)
 		volume = m_oscillators[m_slot - 1].data;
-	m_dac_sample = (int(data) - 128) * m_volume_gain[m_volume_knee][volume];
+	m_dac_sample = m_dac_level[volume * 256 + data] + (int(data) - 128) * carry;
+	m_dac_carry = m_volume_carry[volume];
 }
 
 u8 es5503_device::register_read(uint8_t address) const
