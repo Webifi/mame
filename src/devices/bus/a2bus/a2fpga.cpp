@@ -101,6 +101,7 @@ void a2bus_a2fpga_device::device_reset()
 
 void a2bus_a2fpga_device::device_stop()
 {
+	fprintf(stderr, "A2FPGA bus cycles forwarded=%llu shr_writes=%llu via_writes=%llu\n", (unsigned long long)m_cycle_count, (unsigned long long)m_shr_writes, (unsigned long long)m_via_writes);
 	if (m_client) {
 		a2fpga_client_close(m_client);
 		m_client = nullptr;
@@ -128,7 +129,9 @@ void a2bus_a2fpga_device::mega_dma_w(bool active)
 bool a2bus_a2fpga_device::observe_mega_cycle(a2bus_mega_cycle const &cycle, uint8_t &data)
 {
 	if (!m_client) return false;
-	if (cycle.phased && cycle.ph0) return false;
+	// observer_deliver reports both the PH0-high and PH0-low edges with
+	// phased=false. Data is valid at the falling edge, so forward once.
+	if (cycle.ph0) return false;
 
 	a2fpga_bus_cycle_t c{};
 	c.ticks_14m = attotime_to_14m(cycle.time);
@@ -136,15 +139,23 @@ bool a2bus_a2fpga_device::observe_mega_cycle(a2bus_mega_cycle const &cycle, uint
 	c.data      = cycle.data;
 	c.rw_n      = cycle.read ? 1 : 0;
 	c.m2sel_n   = cycle.m2sel_n ? 1 : 0;
-	c.m2b0      = (cycle.m2b0_valid && cycle.m2b0) ? 1 : 0;
+	c.m2b0      = cycle.m2b0 ? 1 : 0; // bank bit, even if pin 35 is not bonded on this slot
 	c.dma_n     = m_dma_active ? 0 : 1;
 	c.rdy_n     = 1;
 	c.reset_n   = 1;
 	c.slot_num  = static_cast<uint8_t>(slotno());
 	m_last_14m_tick = c.ticks_14m;
+	m_cycle_count++;
+
+	if (!c.rw_n && c.addr >= 0x2000 && c.addr < 0x3900 && c.m2b0)
+		m_shr_writes++;
+	if (!c.rw_n && (c.addr & 0xff00) == 0xc400)
+		m_via_writes++;
+
 
 	a2fpga_bus_result_t res{};
 	if (a2fpga_client_bus_cycle(m_client, &c, &res) != 0) return false;
+
 	apply_bus_result(res);
 	set_slot_rdy(res.rdy_n != 0);
 	if (cycle.read && res.driven) {
@@ -161,7 +172,10 @@ bool a2bus_a2fpga_device::synchronize_mega(attotime when)
 	uint64_t target = attotime_to_14m(when);
 	if (a2fpga_client_sync(m_client, target, &res) == 0) {
 		apply_bus_result(res);
-		set_slot_rdy(res.rdy_n != 0);
+		// A sync only advances simulated time. Its result used to be
+		// zero-initialized, so rdy_n==0 pulled /RDY low and, because the
+		// observer queue was non-empty, mega_ready() did not release the
+		// CPU when a later cycle reported ready. Do not drive /RDY here.
 	}
 	return true;
 }

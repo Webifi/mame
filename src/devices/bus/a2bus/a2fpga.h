@@ -68,6 +68,9 @@ private:
 	bool m_dma_active = false;
 	bool m_irq_asserted = false;
 	uint64_t m_last_14m_tick = 0;
+	uint64_t m_cycle_count = 0;
+	uint64_t m_shr_writes = 0;
+	uint64_t m_via_writes = 0;
 	uint32_t m_last_frame_seq = 0xFFFFFFFFu;
 	std::vector<uint8_t> m_hdmi_rgb;
 };
