@@ -542,9 +542,11 @@ void es5503_device::refresh(uint8_t osc)
 	if (o.control & 8)
 		o.irqpend = true;
 
-	// Bits fade to one at different times. A ROM 01 machine loses every register in
-	// about 1.5 seconds. On a ROM 03 machine one of eight control registers had
-	// changed after two seconds, from $F1 to $F3.
+	// Bits fade to one at different times. Ian Brumby's DOCGRADE disk reads eight control
+	// registers after two seconds: all have changed on a ROM 01 machine, and one, from $F1
+	// to $F3, on a ROM 03 machine. So bit 1 fades first. Until 2.5 seconds it is the only
+	// control bit that fades here: in swap mode, voices would start each other, and the
+	// disk's next test would get its interrupts in another order.
 	const uint64_t spread = m_late_chip ? uint64_t(m_input_clock) * 16 : m_input_clock / 2;
 	unsigned cell = osc * 48;
 	auto fade = [this, &cell, age, spread](unsigned value, unsigned bits)
@@ -554,7 +556,8 @@ void es5503_device::refresh(uint8_t osc)
 				value |= 1U << bit;
 		return value;
 	};
-	o.control = fade(o.control, 8);
+	const uint8_t control = fade(o.control, 8);
+	o.control = (age >= uint64_t(m_input_clock) * 5 / 2) ? control : (o.control | (control & 2));
 	o.freq = fade(o.freq, 16);
 	o.vol = fade(o.vol, 8);
 	o.data = fade(o.data, 8);

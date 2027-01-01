@@ -173,7 +173,8 @@ private:
 	int slots_until(uint8_t osc) const;
 	bool faded(const oscillator &o) const { return m_tick >= o.refreshed + m_input_clock; }
 	void refresh(uint8_t osc);
-	bool held(uint64_t fall) const { return fall <= m_held_until; }
+	// Three DOCGRADE runs on ROM 03 machines never showed this.
+	bool held(uint64_t fall) const { return !m_late_chip && fall <= m_held_until; }
 	uint32_t wave_address(const oscillator &o) const;
 	u8 register_read(uint8_t address) const;
 	void register_write(uint8_t address, uint8_t data);

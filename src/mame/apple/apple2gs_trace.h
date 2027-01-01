@@ -152,7 +152,7 @@ void apple2gs_state::trace_state::sndglu_log_access(unsigned port, bool read, u8
 {
 	if (m_owner.machine().side_effects_disabled())
 		return;
-	const attotime now = (read && port == 13) ? m_owner.sndglu_read_time() : m_owner.sndglu_now();
+	const attotime now = m_owner.sndglu_now();
 	const u64 ticks = now.as_ticks(A2GS_14M);
 	const int64_t cycle = (ticks / 912) * 65 + std::min<u64>((ticks % 912) / 14, 64);
 	m_glu_log_context = { now, m_glu_log_last_cycle < 0 ? -1 : cycle - m_glu_log_last_cycle,
