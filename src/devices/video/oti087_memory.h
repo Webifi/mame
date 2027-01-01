@@ -57,22 +57,20 @@ struct oti087_memory_timing
 		return release + attotime::from_nsec(rise_ns + decoder_ns + setup_ns);
 	}
 
-	// Called at a new raster line, lazily. Completed idle lines have no
-	// outstanding work: skip them arithmetically. An unfinished CPU/cache
-	// transfer retains its reservation and delays this line's refresh.
+	// Called at a new raster line, lazily: no call comes for a line without an
+	// access. So a line can't depend on the display or refresh cycles of the
+	// line before. Only a CPU cycle can still run, and its page is closed
+	// (convention).
 	void begin_line(s64 start, s64 active_delay_as, s64 word_period_as, u32 visible_words, unsigned refresh)
 	{
-		// Retire the preceding line's work before changing its raster inputs.
-		// A cycle already in flight, or an outstanding refresh, survives.
-		advance(start);
 		line = start;
 		active_as = active_delay_as;
 		word_as = std::max(clock_as * page_cycle, word_period_as);
 		words = visible_words;
 		served = 0;
-		busy = std::max(busy, start) + (display_open ? precharge : 0);
-		refresh_pending += refresh;
-		display_open = false;
+		busy = std::max({ start, write_end, read_end + random_cycle - ras_data - read_pipeline });
+		refresh_pending = refresh;
+		display_open = refresh_open = false;
 	}
 	u32 drained(s64 t) const
 	{
