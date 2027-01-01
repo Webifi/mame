@@ -653,6 +653,8 @@ private:
 	u8 m_twgs_fw[0x200];
 	void twgs_build_firmware();
 	void twgs_reset_config();
+	void twgs_reset();
+	void twgs_kernel_reset();
 	void twgs_speed_index(int index);
 	int twgs_cur_index();
 	u16 twgs_index_freq(int index);
@@ -1878,16 +1880,7 @@ void apple2gs_state::machine_reset()
 		m_accel_gsxsettings = 0;
 		m_accel_slotspk = 0;
 		m_accel_percent = 0;
-		if (m_twgs_real)
-		{
-			std::fill(std::begin(m_twgs_tag), std::end(m_twgs_tag), 0);
-			m_twgs_serial = 0;
-			m_twgs_nvram->cs_write(0);
-			m_twgs_boot = true;
-			twgs_set_config(0x06);
-		}
-		else
-			twgs_reset_config();
+		twgs_reset();
 	}
 	if (m_twgs_real || (m_mega_observe && m_twgs))
 	{
@@ -1900,18 +1893,7 @@ void apple2gs_state::machine_reset()
 				if (m_twgs_stream_owned)
 					twgs_kernel_schedule();
 			});
-		if (cold_start)
-		{
-			m_twgs_kernel = twgs_decoded::slot_timing<TWGS_TIME_SCALE>{};
-			m_twgs_kernel_started = false;
-			m_twgs_transaction = m_twgs_retired = m_twgs_visible = 0;
-			m_twgs_unemitted_cycles = 0;
-			m_twgs_cycle_charge = 0;
-		}
-		if (!m_twgs_real)
-			m_twgs_kernel.c.fpga.clock_full(0xbc0000, false, m_twgs_config, false);
-		m_twgs_access_pending = m_twgs_access_suspended = false;
-		m_twgs_kernel.pending = false;
+		twgs_kernel_reset();
 		m_maincpu->set_memory_hook(m_twgs ? g65816_device::memory_hook_delegate(&apple2gs_state::twgs_memory, this) : g65816_device::memory_hook_delegate());
 		m_maincpu->set_cached_access(m_twgs ? g65816_device::cached_access_delegate(&apple2gs_state::twgs_cached_access, this) : g65816_device::cached_access_delegate());
 		m_maincpu->set_internal_hook(m_twgs_kernel_on ? g65816_device::internal_hook_delegate(&apple2gs_state::twgs_internal, this) : g65816_device::internal_hook_delegate());
@@ -2151,6 +2133,36 @@ void apple2gs_state::twgs_build_firmware()
 			}
 		}
 	}
+}
+
+// At each reset the card's ROM starts again. After a warm reset it skips its cold start,
+// because word 6 of the X2444 then still has the mark $AE.
+void apple2gs_state::twgs_reset()
+{
+	if (m_twgs_real)
+	{
+		std::fill(std::begin(m_twgs_tag), std::end(m_twgs_tag), 0);
+		m_twgs_serial = 0;
+		m_twgs_nvram->cs_write(0);
+		m_twgs_boot = true;
+		twgs_set_config(0x06);
+	}
+	else
+		twgs_reset_config();
+}
+
+// A reset lasts far longer than a transfer, and the card's GALs are clocked during it. So
+// the CPU starts with an idle bus: a transfer that the reset broke off must not answer it.
+void apple2gs_state::twgs_kernel_reset()
+{
+	m_twgs_kernel = twgs_decoded::slot_timing<TWGS_TIME_SCALE>{};
+	m_twgs_kernel_started = false;
+	m_twgs_transaction = m_twgs_retired = m_twgs_visible = 0;
+	m_twgs_unemitted_cycles = 0;
+	m_twgs_cycle_charge = 0;
+	if (!m_twgs_real)
+		m_twgs_kernel.c.fpga.clock_full(0xbc0000, false, m_twgs_config, false);
+	m_twgs_access_pending = m_twgs_access_suspended = false;
 }
 
 // ResetTW: the settings of the TWGS control panel (here: the machine configuration)
@@ -2587,7 +2599,12 @@ void apple2gs_state::twgs_kernel_cycle(u32 address, int type, u8 &data)
 	{
 		t.x4 = (BT_PER_SEC * TWGS_TIME_SCALE) / (u64(m_accel_speed) * 4);
 		t.c.mask = m_twgs_mask;
-		t.start(twgs_ticks(m_maincpu->local_time()));
+		// A keyboard reset comes from another processor, whose time can be ahead of
+		// the CPU's. No clock edge can be in the past, so the CPU waits for the rest.
+		const u64 local = twgs_ticks(m_maincpu->local_time());
+		const u64 first = std::max(local, twgs_ticks(machine().scheduler().base_time()));
+		t.start(first);
+		m_twgs_cycle_charge += first - local;
 		m_twgs_kernel_started = true;
 	}
 	if (!m_twgs_access_pending)
@@ -7508,8 +7525,13 @@ void apple2gs_state::adbmicro_p2_out(u8 data)
 		m_keyglu_host_bus = 0;
 		m_slow_keyglu_pending = 0;
 		m_as_bus_retry = false;
-		m_twgs_access_pending = m_twgs_access_suspended = m_twgs_kernel.pending = false;
+		if (m_twgs)
+			twgs_reset();
+		if (m_twgs_kernel_on)
+			twgs_kernel_reset();
 		m_maincpu->reset();
+		// A reset clears the CPU's cycle count, which the bus clock follows.
+		m_bt_resync = true;
 		if (m_twgs)
 			twgs_reset_switches();
 		if (m_accel_present)
