@@ -29,6 +29,7 @@
 #include "a2memexp.h"
 #include "a2midi.h"
 #include "a2mockingboard.h"
+#include "a2fpga.h"
 #include "a2parprn.h"
 #include "a2pic.h"
 #include "a2sam.h"
@@ -97,6 +98,7 @@ void apple2_cards(device_slot_interface &device)
 	device.option_add("diskiing13", A2BUS_DISKIING13);         // Disk II Controller Card, cycle-accurate version
 	device.option_add("diskiiiwm", A2BUS_IWM_CARD);            // IWM Disk II Controller Card
 	device.option_add("mockingboard", A2BUS_MOCKINGBOARD);     // Sweet Micro Systems Mockingboard
+	device.option_add("a2fpga", A2BUS_A2FPGA);     // A2FPGA co-simulation bridge
 	device.option_add("phasor", A2BUS_PHASOR);                 // Applied Engineering Phasor
 	device.option_add("cffa2", A2BUS_CFFA2);                   // CFFA2000 Compact Flash for Apple II (www.dreher.net), 65C02/65816 firmware
 	device.option_add("cffa3000", A2BUS_CFFA3000);
@@ -177,6 +179,7 @@ void apple2e_cards(device_slot_interface &device)
 	device.option_add("diskiing13", A2BUS_DISKIING13);         // Disk II Controller Card, cycle-accurate version
 	device.option_add("diskiiiwm", A2BUS_IWM_CARD);            // IWM Disk II Controller Card
 	device.option_add("mockingboard", A2BUS_MOCKINGBOARD);     // Sweet Micro Systems Mockingboard
+	device.option_add("a2fpga", A2BUS_A2FPGA);     // A2FPGA co-simulation bridge
 	device.option_add("phasor", A2BUS_PHASOR);                 // Applied Engineering Phasor
 	device.option_add("cffa2", A2BUS_CFFA2);                   // CFFA2000 Compact Flash for Apple II (www.dreher.net), 65C02/65816 firmware
 	device.option_add("cffa3000", A2BUS_CFFA3000);
@@ -268,6 +271,7 @@ void apple2gs_cards(device_slot_interface &device)
 
 	device.option_add("diskiing", A2BUS_DISKIING);             // Disk II Controller Card, cycle-accurate version
 	device.option_add("mockingboard", A2BUS_MOCKINGBOARD);     // Sweet Micro Systems Mockingboard
+	device.option_add("a2fpga", A2BUS_A2FPGA);     // A2FPGA co-simulation bridge
 	device.option_add("phasor", A2BUS_PHASOR);                 // Applied Engineering Phasor
 	device.option_add("cffa2", A2BUS_CFFA2);                   // CFFA2000 Compact Flash for Apple II (www.dreher.net), 65C02/65816 firmware
 	device.option_add("cffa3000", A2BUS_CFFA3000);
@@ -353,7 +357,8 @@ void apple3_cards(device_slot_interface &device)
 	device.option_add("focusdrive", A2BUS_FOCUSDRIVE);     // Focus Drive IDE card
 	device.option_add("cmsscsi", A2BUS_CMSSCSI);           // CMS Apple II SCSI Card
 	device.option_add("titan3plus2", A2BUS_TITAN3PLUS2);   // Titan /// Plus 2 card
-	device.option_add("mockingboard", A2BUS_MOCKINGBOARD); // Sweet Micro Systems Mockingboard (experimental on ///)
+	device.option_add("mockingboard", A2BUS_MOCKINGBOARD);     // Sweet Micro Systems Mockingboard
+	device.option_add("a2fpga", A2BUS_A2FPGA); // A2FPGA co-simulation bridge (experimental on ///)
 	device.option_add("softcard3", A2BUS_SOFTCARD3);       // Microsoft SoftCard ///
 	device.option_add("grafex", A2BUS_GRAFEX);             // Grafex card (µPD7220 graphics)
 }
