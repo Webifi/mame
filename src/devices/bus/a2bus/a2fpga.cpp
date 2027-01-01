@@ -5,6 +5,7 @@
 #include "a2fpga.h"
 
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 
 DEFINE_DEVICE_TYPE(A2BUS_A2FPGA, a2bus_a2fpga_device, "a2fpga", "A2FPGA Verilator Co-Sim Card (HDMI)")
@@ -34,6 +35,11 @@ void a2bus_a2fpga_device::device_add_mconfig(machine_config &config)
 uint32_t a2bus_a2fpga_device::screen_update_a2fpga(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
 	if (m_client) {
+		// The Mega II observer only advances co-sim time for slot-visible
+		// cycles. A bank-00 spin loop is not observed, so without this the
+		// FPGA clock stops and the HDMI frame freezes mid-draw.
+		a2fpga_bus_result_t sync_res{};
+		a2fpga_client_sync(m_client, attotime_to_14m(machine().time()), &sync_res);
 		a2fpga_frame_header_t hdr{};
 		int rc = a2fpga_client_get_frame(m_client, m_last_frame_seq, &hdr, m_hdmi_rgb.data(), m_hdmi_rgb.size());
 		if (rc == 1) {
