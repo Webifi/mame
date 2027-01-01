@@ -3741,6 +3741,11 @@ u64 apple2gs_state::bt_instruction(u32 pc)
 		}
 		const u64 duration = base * m_bt_cycle + m_bt_istall;
 		m_bt_istart += duration;
+		// An AppleSqueezer has no observer epoch (above). At its slow speed the CPU clock is
+		// 0.36 Hz below the one of BT, so after seconds without a speed change BT would put
+		// an access into the scheduler's past.
+		if (m_as_model && m_mega_observe)
+			m_bt_istart = std::max(m_bt_istart, u64(m_maincpu->local_time().as_double() * double(BT_PER_SEC)));
 		m_btc[BTC_TIME] += duration;
 		m_btpc[m_bt_ipc * 3 + 2] += duration / BT_PAGE_UNIT;
 	}
