@@ -126,15 +126,46 @@ class oak_oti087_vga_device : public svga_device
 	void dac_w(u8 rs, u8 data);
 	void access_complete();
 	void memory_line(attotime now);
+	int blank_position() const;
 	void postload();
 	void eeprom_update();
 	void eeprom_do_w(int state);
 	u8 csel_pins() const;
 	bool vertical_retrace();
 	void schedule_display_latch(unsigned timers = 3);
+	// Register writes and VRAM writes can come at any pixel of the frame.
+	// Before a change, the pixels that already have the old state are drawn.
+	int output_delay() const;
+	void draw_to_beam();
 	void flush_display();
+	void hold_output();
+	u8 output_pixel();
+	// Part of the VRAM, in display order.
+	struct vram_range
+	{
+		u32 first = 0, size = 0;
+		bool contains(u32 address) const { return address - first < size; }
+	};
+	vram_range shown_rows(unsigned first, unsigned last) const;
+	unsigned first_undrawn_line(unsigned line) const;
+	void follow_beam();
+	void before_vram_change(u32 address, u8 old);
+	// A pixel gets its color some time after the chip has read its VRAM.
+	// Until the pixel at position, drawing still needs the old byte. A
+	// position counts from the start of the screen's vertical blanking.
+	struct old_byte
+	{
+		attotime time;
+		int position;
+		u32 address;
+		u8 data;
+	};
+	void draw_window(bitmap_rgb32 &bitmap, rectangle const &area);
+	void draw_span(bitmap_rgb32 &bitmap, rectangle const &area, int line);
+	void draw_fields(int pixels, int end);
 	int begin_row_change();
 	void end_row_change(int beam);
+	int started_line() const;
 	void schedule_character_map();
 	void schedule_pan();
 	struct row_state
@@ -162,6 +193,9 @@ class oak_oti087_vga_device : public svga_device
 	TIMER_CALLBACK_MEMBER(pan_tick);
 
 	bool packed() const { return (m_ext[0x21] & 0x0c) == 4; }
+
+	// Two dots of four bits make one pixel of eight bits.
+	bool paired_pixels() const { return BIT(vga.attribute.data[0x10], 6) && !packed(); }
 
 	u32 storage_address(u32 linear) const;
 	u8 linear_byte(u32 address) const;
@@ -202,9 +236,19 @@ class oak_oti087_vga_device : public svga_device
 	void draw_planar(bitmap_rgb32 &bitmap, rectangle const &cliprect, int ox, int oy);
 	void draw_vga256(bitmap_rgb32 &bitmap, rectangle const &cliprect, int ox, int oy);
 	void draw_graphics(bitmap_rgb32 &bitmap, rectangle const &cliprect, int ox, int oy);
-	template <bool ScanTest = false> void draw_cursor(bitmap_rgb32 &bitmap, rectangle const &cliprect, int ox, int oy);
-	u8 cursor_background_index(row_state const &row, int x) const;
+	void draw_cursor(bitmap_rgb32 &bitmap, rectangle const &cliprect, int ox, int oy);
+	u8 pixel_index(row_state const &row, int x) const;
+	u8 graphics_dot(row_state const &row, unsigned dot) const;
+	struct text_cell
+	{
+		u16 pattern;
+		u8 foreground, background;
+	};
+	template <bool ScanTest> text_cell read_text(row_state const &row, unsigned character) const;
+	// How many dots panning moves a row to the left.
+	unsigned pan_dots(row_state const &row) const;
 	bool blanked(int x, int y) const;
+	u8 attribute_index(u8 index) const;
 	rgb_t attribute_color(u8 index) const;
 	u32 draw_raster(bitmap_rgb32 &bitmap, rectangle const &cliprect, int ox, int oy);
 	rectangle active_raster() const { return rectangle(0, m_active_display[2] - 1, 0, m_active_display[3] - 1); }
@@ -234,11 +278,30 @@ class oak_oti087_vga_device : public svga_device
 	oti087_memory_timing m_memory;
 	attotime m_memory_epoch = attotime::zero;
 	attotime m_memory_next_line = attotime::zero;
+	// CRTC line that m_memory's FIFO reads for. It changes at the start of the
+	// blanking before that line.
+	u32 m_memory_y = 0;
 	std::array<u64, 8> m_memory_raster{};
 	u8 m_ext[0x80]{};
 	std::array<s32, 4> m_active_display{0, 0, 640, 480};
 	std::array<s32, 2> m_display_origin{0, 0};
 	s32 m_crtc_origin = 0;
+	s32 m_line_origin = 0;
+	std::vector<old_byte> m_old_bytes; // in the order of position
+	// Pixel that shows the color of the one before it, and since when.
+	int m_held_pixel = -1;
+	attotime m_held_time = attotime::zero;
+	// Bytes whose change can matter until m_near_until: those in the rows
+	// that the beam passes until then and that are not drawn yet. In text, a
+	// byte of plane 2 can be in a font, which all rows show.
+	vram_range m_near;
+	bool m_near_font = false;
+	attotime m_near_until = attotime::zero, m_drawn_time = attotime::zero;
+	// An interlaced picture, how many pixels of its frame are drawn, and when
+	// that was.
+	bitmap_rgb32 m_fields;
+	int m_fields_drawn = 0;
+	attotime m_fields_time = attotime::zero;
 	attotime m_origin_phase = attotime::zero;
 	bool m_out_of_range = false, m_lock_candidate = true;
 	attotime m_lock_since = attotime::zero;
