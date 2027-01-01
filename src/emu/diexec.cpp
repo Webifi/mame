@@ -494,7 +494,7 @@ void device_execute_interface::interface_clock_changed(bool sync_on_new_clock_do
 
 	// resynchronize the localtime to the clock domain when asked to
 	if (sync_on_new_clock_domain)
-		m_localtime = attotime::from_ticks(m_localtime.as_ticks(device().clock())+1, device().clock());
+		m_localtime = execute_clock_edge(m_localtime);
 
 	// update the device's divisor
 	s64 attos = m_attoseconds_per_cycle;

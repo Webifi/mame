@@ -216,6 +216,8 @@ protected:
 	// tick period without rounding each edge to a whole input clock.
 	virtual attotime execute_cycles_to_attotime(u64 cycles) const { return device().clocks_to_attotime(cycles_to_clocks(cycles)); }
 	virtual u64 execute_attotime_to_cycles(const attotime &duration) const { return clocks_to_cycles(device().attotime_to_clocks(duration)); }
+	// First edge of this clock at or after a time. The edges count from time zero.
+	virtual attotime execute_clock_edge(const attotime &time) const { return attotime::from_ticks(time.as_ticks(device().clock()) + 1, device().clock()); }
 	virtual u32 execute_min_cycles() const noexcept;
 	virtual u32 execute_max_cycles() const noexcept;
 

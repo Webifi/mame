@@ -53,6 +53,10 @@ public:
 
 	auto wdm_handler() { return m_wdm_w.bind(); }
 
+	// Device clocks are whole numbers of Hz. A clock with a fraction, such as the 2863636.36 Hz
+	// of an Apple IIgs, also needs its exact period to stay in step with the rest of the board.
+	void set_exact_clock(u32 clock, attoseconds_t period, bool sync_on_new_clock_domain = false);
+
 	// bus hook: called after each memory access with the address and the
 	// access type; it gives the extra cycles of the access (a bus timing model)
 	enum { BUS_OPCODE = 0, BUS_OPERAND, BUS_READ, BUS_WRITE, BUS_VECTOR, BUS_INTERNAL, BUS_INTERNAL_WRITE, BUS_INTERRUPT };
@@ -133,6 +137,9 @@ protected:
 	// device_execute_interface overrides
 	virtual uint32_t execute_min_cycles() const noexcept override { return 1; }
 	virtual uint32_t execute_max_cycles() const noexcept override { return 20; }
+	virtual attotime execute_cycles_to_attotime(u64 cycles) const override;
+	virtual u64 execute_attotime_to_cycles(const attotime &duration) const override;
+	virtual attotime execute_clock_edge(const attotime &time) const override;
 	virtual void execute_run() override;
 	virtual void execute_set_input(int inputnum, int state) override;
 
@@ -346,6 +353,8 @@ protected:
 	bool m_wait_restart = false, m_wait_nmi = false, m_wait_halted = false;
 	bool m_wait_sync_after = false;
 	u64 m_wait_begin_cycles = 0, m_wait_idle_cycles = 0;
+	u64 m_clock_period = 0; // attoseconds, or 0 when the whole number of Hz is exact
+	bool has_exact_clock() const { return m_clock_period && clock() == unscaled_clock(); }
 	u8 m_wait_kind = 0, m_wait_count = 0, m_wait_pos = 0;
 	int m_wait_spent = 0;
 	u64 m_wait_start_cycles = 0;

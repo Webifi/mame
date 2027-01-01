@@ -58,7 +58,6 @@
 
 #include "twgs_slot_timing.h"
 #include "twgs_clock.h"
-#include "observer_clock.h"
 #include "applesqueezer.h"
 #include "osdcore.h"
 
@@ -933,7 +932,7 @@ private:
 	int mega_observed_access(u32 address, int type, u8 &data);
 	bool mega_slow_keyglu(u32 address, int type, u8 &data, int &cycles);
 	bool mega_selected(u32 address, bool write);
-	void mega_transfer(u32 address, bool read, u8 &data, attotime when, int bank = -1, bool zip_opcode = false, u64 raw_end = 0);
+	void mega_transfer(u32 address, bool read, u8 &data, u64 end, int bank = -1, bool zip_opcode = false);
 	bool m_mega_observe = false, m_mega_waiting = false;
 	// Observer delivery only. CPU/cache/write-buffer timing remains the
 	// validated path; these records carry its already calculated bus ends.
@@ -945,22 +944,16 @@ private:
 	u32 m_slow_keyglu_address = 0;
 	int m_slow_keyglu_cycles = 0;
 	std::array<attotime, MEGA_OBSERVER_QUEUE> m_observer_time{}, m_observer_high_time{};
-	std::array<attotime, MEGA_OBSERVER_QUEUE> m_observer_origin_time{};
-	std::array<u64, MEGA_OBSERVER_QUEUE> m_observer_tick{}, m_observer_period{}, m_observer_divisor{};
-	std::array<u64, MEGA_OBSERVER_QUEUE> m_observer_origin_tick{};
-	attotime m_observer_epoch_time;
-	u64 m_observer_epoch_tick = 0, m_observer_epoch_period = 0, m_observer_epoch_divisor = 1;
+	std::array<u64, MEGA_OBSERVER_QUEUE> m_observer_tick{};
 	u64 m_observer_first_tick = 0;
 	attotime m_observer_cpu_stop_time;
 	unsigned m_observer_head = 0, m_observer_count = 0;
 	bool m_observer_held = false, m_observer_read_pending = false, m_observer_high = true;
 	bool m_as_observer_pending = false, m_as_observer_blocked = false;
 	attotime m_observer_first_end;
-	u64 m_observer_cpu_stop_cycles = 0;
 	bool m_observer_cpu_released = false;
 	emu_timer *m_observer_timer = nullptr;
 	void observer_schedule();
-	attotime observer_at(unsigned entry, u64 ticks) const;
 	u64 observer_ticks(attotime when) const;
 	TIMER_CALLBACK_MEMBER(observer_deliver);
 	attotime m_mega_bus_time;
@@ -1202,14 +1195,6 @@ void apple2gs_state::machine_start()
 	save_item(NAME(m_slow_keyglu_cycles));
 	save_item(NAME(m_observer_high_time));
 	save_item(NAME(m_observer_tick));
-	save_item(NAME(m_observer_origin_time));
-	save_item(NAME(m_observer_origin_tick));
-	save_item(NAME(m_observer_period));
-	save_item(NAME(m_observer_divisor));
-	save_item(NAME(m_observer_epoch_time));
-	save_item(NAME(m_observer_epoch_tick));
-	save_item(NAME(m_observer_epoch_period));
-	save_item(NAME(m_observer_epoch_divisor));
 	save_item(NAME(m_observer_first_tick));
 	save_item(NAME(m_observer_cpu_stop_time));
 	save_item(NAME(m_observer_head));
@@ -1220,7 +1205,6 @@ void apple2gs_state::machine_start()
 	save_item(NAME(m_observer_read_pending));
 	save_item(NAME(m_as_observer_pending));
 	save_item(NAME(m_as_observer_blocked));
-	save_item(NAME(m_observer_cpu_stop_cycles));
 	save_item(NAME(m_observer_cpu_released));
 	// KEYGLU's two clock domains also need zero-time bus continuations.
 	m_maincpu->enable_bus_wait();
@@ -1783,7 +1767,6 @@ void apple2gs_state::machine_reset()
 	m_slow_counter = 0;
 
 	// always assert full speed on reset
-	m_maincpu->set_unscaled_clock(A2GS_2_8M);
 	m_last_speed = true;
 	m_zip_ramrd = m_zip_ramwrt = m_zip_altzp = false;
 	m_zip_store80 = m_zip_page2 = m_zip_hires = false;
@@ -1998,7 +1981,6 @@ void apple2gs_state::update_speed()
 			return;
 		}
 		m_last_speed = true;
-		m_maincpu->set_unscaled_clock(speed);
 		bt_setup(speed);
 		return;
 	}
@@ -2007,9 +1989,7 @@ void apple2gs_state::update_speed()
 		// Keep the accounting clock fixed at the card oscillator / 4. Actual
 		// slow/fast selection and transition latency come from the GALs.
 		m_last_speed = true;
-		if (m_maincpu->unscaled_clock() != m_accel_speed)
-			m_maincpu->set_unscaled_clock(m_accel_speed);
-		if (m_bt_mode != BT_TWGS || m_bt_cycle != bt_ticks(m_accel_speed))
+		if (m_maincpu->unscaled_clock() != m_accel_speed || m_bt_mode != BT_TWGS || m_bt_cycle != bt_ticks(m_accel_speed))
 			bt_setup(m_accel_speed);
 		return;
 	}
@@ -2034,7 +2014,6 @@ void apple2gs_state::update_speed()
 	}
 
 	m_last_speed = (new_speed != A2GS_1M.value());
-	m_maincpu->set_unscaled_clock(new_speed, !m_last_speed); // re-align with PH0
 	bt_setup(new_speed);
 }
 
@@ -2816,7 +2795,7 @@ void apple2gs_state::twgs_drain(unsigned count)
 		if (m_mega_observe && mega_selected(m_twgs_waddr[0], true))
 		{
 			u8 data = m_twgs_wdata[0];
-			mega_transfer(m_twgs_waddr[0], false, data, bt_at(m_twgs_wend[0]));
+			mega_transfer(m_twgs_waddr[0], false, data, m_twgs_wend[0]);
 		}
 		--m_twgs_wcount;
 		for (unsigned i = 0; i < m_twgs_wcount; ++i)
@@ -3188,7 +3167,7 @@ void apple2gs_state::as_schedule()
 	}
 	const auto &front = m_as_fifo.entries[m_as_fifo.head];
 	const bool observed = m_mega_observe && (front.io ? as_io_class(front.address, true) == BC_MEGA : front.slow_address != 0xffffffff);
-	const attotime when = bt_at(front.end) - (observed ? bt_at(7 * BT_CLK) : attotime::zero);
+	const attotime when = bt_at(front.end - (observed ? 7 * BT_CLK : 0));
 	const attotime now = machine().time();
 	if (observed)
 	{
@@ -3214,9 +3193,8 @@ void apple2gs_state::as_flush(u64 time)
 		{
 			// Only an observed Mega II head is prepared at A. Every other
 			// FIFO entry retires at its own F, never through lookahead.
-			const attotime due = bt_at(front.end) - (observed ? bt_at(7 * BT_CLK) : attotime::zero);
 			const u64 tick = front.end - (observed ? 7 * BT_CLK : 0);
-			if (m_as_observer_pending || tick > time || due > at || (observed && m_maincpu->executing()))
+			if (m_as_observer_pending || tick > time || bt_at(tick) > at || (observed && m_maincpu->executing()))
 				break;
 		}
 		else if (front.end > time)
@@ -3229,7 +3207,7 @@ void apple2gs_state::as_flush(u64 time)
 		if (observed)
 		{
 			m_as_observer_pending = true;
-			mega_transfer(entry.address, false, entry.data, bt_at(entry.end));
+			mega_transfer(entry.address, false, entry.data, entry.end);
 			break;
 		}
 		m_as_fifo.retire(entry);
@@ -3473,7 +3451,7 @@ bool apple2gs_state::as_access(u32 address, int type, u8 &data, int &cycles)
 			// Prepare A now. The observer's F callback performs the actual
 			// read, including KEYGLU's chronological latch rendezvous.
 			data = 0xff;
-			mega_transfer(address, true, data, bt_at(end));
+			mega_transfer(address, true, data, end);
 		}
 		else
 			data = space.read_byte(address);
@@ -3579,22 +3557,24 @@ void apple2gs_state::bt_setup(u32 speed)
 		mode = BT_APPLESQUEEZER;
 	const u64 cycle =
 		((mode == BT_ZIP) || (mode == BT_TWGS) || (mode == BT_NATIVE) || (mode == BT_APPLESQUEEZER)) ? bt_ticks(speed) : BT_FAST;
-	if (m_mega_observe && !m_twgs_kernel_on && !m_as_model && m_bt_mode != BT_OFF && m_observer_epoch_period &&
-		m_maincpu->bus_instruction_active() && cycle != m_bt_cycle)
+	if (m_mega_observe && !m_twgs_kernel_on && !m_as_model && m_bt_mode != BT_OFF && m_maincpu->bus_instruction_active() && cycle != m_bt_cycle)
 	{
 		// A ZipGS temporary slowdown may expire between the bytes of one
 		// 65816 word store (Instruction Manual v1.04, temporary slowdowns).
 		// Its completed motherboard edge cannot move when the local clock
 		// changes. Reinterpreting all earlier accesses with the new stride
 		// would schedule the high byte in the low byte's already used PH0.
-		const u64 boundary = m_bt_istart + m_bt_idx * m_bt_cycle + m_bt_istall;
-		m_observer_epoch_time = apple2gs_observer::at(
-			boundary, m_observer_epoch_time, m_observer_epoch_tick, m_observer_epoch_period, m_observer_epoch_divisor);
-		m_observer_epoch_tick = boundary;
-		m_observer_epoch_period = m_maincpu->cycles_to_attotime(1).attoseconds();
-		m_observer_epoch_divisor = cycle;
-		m_bt_istart = apple2gs_observer::rebase(m_bt_istart, m_bt_idx, m_bt_cycle, cycle);
+		m_bt_istart = m_bt_istart + m_bt_idx * m_bt_cycle - m_bt_idx * cycle;
 	}
+	// A CPU cycle lasts exactly as long as a cycle of this model, so the two never drift apart.
+	// At 1 MHz it is the mean of the 65 Mega II cycles in a line, in step with PH0. The decoded
+	// TransWarp GS counts the card's own clock, which is a whole number of Hz.
+	if (m_twgs_kernel_on && mode == BT_TWGS)
+		m_maincpu->set_exact_clock(speed, 0);
+	else if (mode == BT_OFF)
+		m_maincpu->set_exact_clock(speed, bt_at(BT_LINE).attoseconds() / 65, true);
+	else
+		m_maincpu->set_exact_clock(speed, bt_at(cycle).attoseconds());
 	m_bt_mode = mode;
 	m_bt_cycle = cycle;
 	m_bt_twslow = false;
@@ -3719,19 +3699,6 @@ u64 apple2gs_state::bt_instruction(u32 pc)
 		m_bt_resync = false;
 		m_bt_istart = u64(m_maincpu->local_time().as_double() * double(BT_PER_SEC));
 		m_bt_frac = 0;
-		if (m_mega_observe)
-		{
-			// BT is the existing cycle-accounting coordinate. Its stock
-			// 5280 ticks imply 2863636.363636 Hz; MAME's CPU clock is the
-			// integer 2863636 Hz. Anchor observer deadlines to the SAME
-			// accumulated CPU period, not a second absolute clock that
-			// eventually places an undelivered edge in the scheduler's past.
-			// This changes no CPU/cache charge or card-absent bus arithmetic.
-			m_observer_epoch_time = m_maincpu->local_time();
-			m_observer_epoch_tick = m_bt_istart;
-			m_observer_epoch_period = m_maincpu->cycles_to_attotime(1).attoseconds();
-			m_observer_epoch_divisor = m_bt_cycle;
-		}
 	}
 	else
 	{
@@ -3773,11 +3740,6 @@ u64 apple2gs_state::bt_instruction(u32 pc)
 		}
 		const u64 duration = base * m_bt_cycle + m_bt_istall;
 		m_bt_istart += duration;
-		// An AppleSqueezer has no observer epoch (above). At its slow speed the CPU clock is
-		// 0.36 Hz below the one of BT, so after seconds without a speed change BT would put
-		// an access into the scheduler's past.
-		if (m_as_model && m_mega_observe)
-			m_bt_istart = std::max(m_bt_istart, u64(m_maincpu->local_time().as_double() * double(BT_PER_SEC)));
 		m_btc[BTC_TIME] += duration;
 		m_btpc[m_bt_ipc * 3 + 2] += duration / BT_PAGE_UNIT;
 	}
@@ -4103,7 +4065,7 @@ bool apple2gs_state::mega_selected(u32 address, bool write)
 	return write && as_shadowed(address);
 }
 
-void apple2gs_state::mega_transfer(u32 address, bool read, u8 &data, attotime when, int bank, bool zip_opcode, u64 raw_end)
+void apple2gs_state::mega_transfer(u32 address, bool read, u8 &data, u64 end, int bank, bool zip_opcode)
 {
 	if (machine().side_effects_disabled())
 		return;
@@ -4122,15 +4084,9 @@ void apple2gs_state::mega_transfer(u32 address, bool read, u8 &data, attotime wh
 	m_observer_flags[tail] = read | (bool(bank) << 1) | (blocking << 2) | ((m_as_observer_pending && !read) << 3) |
 		((read && m_bt_mode == BT_ZIP && zip_cacheable(address)) << 4) | ((read && m_bt_mode == BT_TWGS && m_twgs_access_cacheable) << 5) |
 		((read && m_as_model) << 6) | (zip_opcode << 7);
-	// Capture both endpoints and their clock conversion now: a queued
-	// posted write retains its epoch when software changes the CPU clock.
-	m_observer_tick[tail] = raw_end ? raw_end : observer_ticks(when);
-	m_observer_period[tail] = raw_end ? m_observer_epoch_period : 0;
-	m_observer_divisor[tail] = raw_end ? m_observer_epoch_divisor : 1;
-	m_observer_origin_time[tail] = m_observer_epoch_time;
-	m_observer_origin_tick[tail] = m_observer_epoch_tick;
-	m_observer_time[tail] = raw_end ? observer_at(tail, raw_end) : when;
-	m_observer_high_time[tail] = raw_end ? observer_at(tail, raw_end - 7 * BT_CLK) : when - bt_at(7 * BT_CLK);
+	m_observer_tick[tail] = end;
+	m_observer_time[tail] = bt_at(end);
+	m_observer_high_time[tail] = bt_at(end - 7 * BT_CLK);
 	if (blocking)
 	{
 		m_observer_read_pending = read;
@@ -4139,12 +4095,6 @@ void apple2gs_state::mega_transfer(u32 address, bool read, u8 &data, attotime wh
 	if (m_maincpu->executing())
 		m_maincpu->synchronize_after_bus();
 	observer_schedule();
-}
-
-attotime apple2gs_state::observer_at(unsigned entry, u64 ticks) const
-{
-	return apple2gs_observer::at(
-		ticks, m_observer_origin_time[entry], m_observer_origin_tick[entry], m_observer_period[entry], m_observer_divisor[entry]);
 }
 
 u64 apple2gs_state::observer_ticks(attotime when) const
@@ -4166,11 +4116,9 @@ void apple2gs_state::observer_schedule()
 			for (unsigned n = 16; n; --n)
 			{
 				const unsigned i = (m_observer_head + MEGA_OBSERVER_QUEUE + 1 - n) % MEGA_OBSERVER_QUEUE;
-				osd_printf_error("OBSERVER_HISTORY i=%u a=%06x flags=%x raw=%llu A=%s F=%s epoch=%llu/%s period=%llu divisor=%llu\n", i,
-					m_observer_address[i], m_observer_flags[i], (unsigned long long)m_observer_tick[i],
-					m_observer_high_time[i].as_string(15), m_observer_time[i].as_string(15), (unsigned long long)m_observer_origin_tick[i],
-					m_observer_origin_time[i].as_string(15), (unsigned long long)m_observer_period[i],
-					(unsigned long long)m_observer_divisor[i]);
+				osd_printf_error("OBSERVER_HISTORY i=%u a=%06x flags=%x raw=%llu A=%s F=%s\n", i, m_observer_address[i],
+					m_observer_flags[i], (unsigned long long)m_observer_tick[i], m_observer_high_time[i].as_string(15),
+					m_observer_time[i].as_string(15));
 			}
 			osd_printf_error("OBSERVER_ACCOUNT head=%u count=%u start=%llu idx=%u stall=%llu frac=%llu cprev=%llu active=%llu\n",
 				m_observer_head, m_observer_count, (unsigned long long)m_bt_istart, m_bt_idx, (unsigned long long)m_bt_istall,
@@ -4268,19 +4216,8 @@ TIMER_CALLBACK_MEMBER(apple2gs_state::observer_deliver)
 		{
 			const unsigned entry = (head + i) % MEGA_OBSERVER_QUEUE;
 			m_observer_tick[entry] += len;
-			if (m_observer_period[entry])
-			{
-				// Reconvert both edges from this entry's original epoch. Adding
-				// rounded periods would accumulate attosecond error on retries.
-				m_observer_time[entry] = observer_at(entry, m_observer_tick[entry]);
-				m_observer_high_time[entry] = observer_at(entry, m_observer_tick[entry] - 7 * BT_CLK);
-			}
-			else
-			{
-				const attotime extra = bt_at(m_observer_tick[entry]) - m_observer_time[entry];
-				m_observer_time[entry] += extra;
-				m_observer_high_time[entry] += extra;
-			}
+			m_observer_time[entry] = bt_at(m_observer_tick[entry]);
+			m_observer_high_time[entry] = bt_at(m_observer_tick[entry] - 7 * BT_CLK);
 		}
 		if (m_as_model)
 		{
@@ -4363,7 +4300,6 @@ void apple2gs_state::mega_ready(int ready)
 		m_mega_waiting = !ready;
 		if (!ready && (!m_as_model || m_observer_read_pending))
 		{
-			m_observer_cpu_stop_cycles = m_maincpu->total_cycles();
 			m_observer_cpu_stop_time = m_maincpu->local_time();
 			m_maincpu->set_bus_ready(false);
 		}
@@ -4372,12 +4308,7 @@ void apple2gs_state::mega_ready(int ready)
 			// Provisional ZipGS model (US 4,794,523 Fig.3A RDY input): a private
 			// cache cycle resumes at R's next local edge; socket credit still
 			// waits for F. Preserve the validated one-byte posting arithmetic.
-			const u64 clocks = m_maincpu->total_cycles() - m_observer_cpu_stop_cycles;
-			const attotime hold = m_maincpu->cycles_to_attotime(clocks);
-			const u64 delay = m_observer_period[m_observer_head] ?
-				apple2gs_observer::elapsed_ticks(m_maincpu->local_time() - m_observer_cpu_stop_time, m_observer_period[m_observer_head],
-					m_observer_divisor[m_observer_head]) :
-				observer_ticks(hold);
+			const u64 delay = observer_ticks(m_maincpu->local_time() - m_observer_cpu_stop_time);
 			m_bt_istall += delay;
 			m_btc[BTC_STALL_WRITE] += delay;
 			m_observer_cpu_released = true;
@@ -4483,8 +4414,8 @@ bool apple2gs_state::mega_slow_keyglu(u32 address, int type, u8 &data, int &cycl
 			m_slow_keyglu_address = address;
 			m_slow_keyglu_cycles = charge;
 		}
-		const u64 end = m_bt_mode == BT_OFF ? 0 : m_bt_slot + sndglu_slot_len(m_bt_slot);
-		mega_transfer(address, read, data, end ? bt_at(end) : m_maincpu->access_completion_time(), -1, false, end);
+		mega_transfer(address, read, data,
+			m_bt_mode == BT_OFF ? observer_ticks(m_maincpu->access_completion_time()) : m_bt_slot + sndglu_slot_len(m_bt_slot));
 		m_observer_keyglu_cycle[tail] = true;
 		if (!blocking)
 		{
@@ -4515,8 +4446,8 @@ int apple2gs_state::mega_observed_access(u32 address, int type, u8 &data)
 		if (zip_opcode)
 			m_zip_repsep_pending = false;
 		mega_transfer(address, read, data,
-			mode == BT_OFF ? m_maincpu->local_time() + m_maincpu->cycles_to_attotime(1) : bt_at(m_bt_slot + sndglu_slot_len(m_bt_slot)), -1,
-			zip_opcode, mode == BT_OFF ? 0 : m_bt_slot + sndglu_slot_len(m_bt_slot));
+			mode == BT_OFF ? observer_ticks(m_maincpu->local_time() + m_maincpu->cycles_to_attotime(1)) : m_bt_slot + sndglu_slot_len(m_bt_slot), -1,
+			zip_opcode);
 	}
 	return cycles;
 }
@@ -4912,7 +4843,7 @@ TIMER_DEVICE_CALLBACK_MEMBER(apple2gs_state::apple2_interrupt)
 		if (height != m_screen->height())
 		{
 			// toggle 50/60 Hz, both use 65 1M cycles per scanline
-			m_screen->configure(m_screen->width(), height, m_screen->visible_area(), HZ_TO_ATTOSECONDS(A2GS_1M.dvalue() / (65 * height)));
+			m_screen->configure(m_screen->width(), height, m_screen->visible_area(), bt_at(height * BT_LINE).attoseconds());
 			if (scanline >= height)
 				scanline -= height;
 		}
@@ -8354,6 +8285,7 @@ void apple2gs_state::apple2gs(machine_config &config)
 	// these must be compensated for in any use of hpos/vpos/hblank/vblank.
 	SCREEN(config, m_screen, SCREEN_TYPE_RASTER);
 	m_screen->set_raw(A2GS_1M * 16, 65 * 16, 0, BORDER_LEFT + 40 * 16 + BORDER_RIGHT, 262, 0, 231);
+	m_screen->set_refresh(bt_at(262 * BT_LINE).attoseconds()); // the exact rate, in step with the bus
 	m_screen->set_screen_update(m_video, NAME((&a2_video_device::screen_update_GS)));
 
 	PALETTE(config, "palette", FUNC(apple2gs_state::palette_init), 256);

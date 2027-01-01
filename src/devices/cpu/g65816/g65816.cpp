@@ -916,6 +916,43 @@ unsigned g65816_device::EA_SIY()   {unsigned ptr=EA_S(); unsigned tmp=g65816i_re
 /* ======================================================================== */
 
 
+void g65816_device::set_exact_clock(u32 clock, attoseconds_t period, bool sync_on_new_clock_domain)
+{
+	const bool same_clock = clock == unscaled_clock() && u64(period) != m_clock_period;
+	m_clock_period = period;
+	if (same_clock)
+		notify_clock_changed(sync_on_new_clock_domain);
+	else
+		set_unscaled_clock(clock, sync_on_new_clock_domain);
+}
+
+attotime g65816_device::execute_cycles_to_attotime(u64 cycles) const
+{
+	if (!has_exact_clock())
+		return cpu_device::execute_cycles_to_attotime(cycles);
+	if (cycles < clock())
+		return attotime(0, cycles * m_clock_period);
+	const u64 seconds = muldivu_64(cycles, m_clock_period, ATTOSECONDS_PER_SECOND);
+	return attotime(seconds, cycles * m_clock_period - seconds * ATTOSECONDS_PER_SECOND);
+}
+
+u64 g65816_device::execute_attotime_to_cycles(const attotime &duration) const
+{
+	if (!has_exact_clock())
+		return cpu_device::execute_attotime_to_cycles(duration);
+	const u64 cycles = muldivu_64(duration.seconds(), ATTOSECONDS_PER_SECOND, m_clock_period);
+	const u64 rest = duration.seconds() * ATTOSECONDS_PER_SECOND - cycles * m_clock_period;
+	return cycles + (rest + duration.attoseconds()) / m_clock_period;
+}
+
+attotime g65816_device::execute_clock_edge(const attotime &time) const
+{
+	if (!has_exact_clock())
+		return cpu_device::execute_clock_edge(time);
+	const attotime edge = execute_cycles_to_attotime(execute_attotime_to_cycles(time));
+	return edge < time ? edge + attotime(0, m_clock_period) : edge;
+}
+
 void g65816_device::device_reset()
 {
 	m_wait_restart = m_wait_active = m_wait_nmi = false;
@@ -1393,6 +1430,7 @@ void g65816_device::device_start()
 	save_item(NAME(m_bus_ready)); save_item(NAME(m_wait_restart));
 	save_item(NAME(m_base_clocks));
 	save_item(NAME(m_wait_halted)); save_item(NAME(m_wait_begin_cycles)); save_item(NAME(m_wait_idle_cycles));
+	save_item(NAME(m_clock_period));
 	save_item(NAME(m_wait_nmi)); save_item(NAME(m_wait_kind));
 	save_item(NAME(m_wait_count)); save_item(NAME(m_wait_pos));
 	save_item(NAME(m_wait_spent)); save_item(NAME(m_wait_registers));
