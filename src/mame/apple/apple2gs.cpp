@@ -58,10 +58,10 @@
 
 #include "twgs_slot_timing.h"
 #include "twgs_clock.h"
-#include "observer_clock.h"
 #include "applesqueezer.h"
 #include "osdcore.h"
 
+#include "a2gsout.h"
 #include "apple2video.h"
 
 #include "apple2common.h"
@@ -81,7 +81,6 @@
 #include "machine/timer.h"
 #include "machine/z80scc.h"
 #include "sound/es5503.h"
-#include "sound/spkrdev.h"
 
 #include "machine/applefdintf.h"
 #include "machine/iwm.h"
@@ -105,7 +104,7 @@ namespace {
 #define A2GS_14M    (A2GS_MASTER_CLOCK/2)
 #define A2GS_7M     (A2GS_MASTER_CLOCK/4)
 #define A2GS_2_8M   (A2GS_MASTER_CLOCK/10)
-#define A2GS_1M     (XTAL(1021800))
+#define A2GS_1M     (A2GS_14M * 65 / 912) // 65 cycles of 14 ticks in each line, the last one 2 ticks longer
 
 #define A2GS_UPPERBANK_TAG "inhbank"
 #define A2GS_AUXUPPER_TAG "inhaux"
@@ -150,7 +149,7 @@ public:
 		  m_a2common(*this, "a2common"),
 		  //      m_a2host(*this, "a2host"),
 		  m_gameio(*this, "gameio"),
-		  m_speaker(*this, "speaker_sound"),
+		  m_sndout(*this, "sndout"),
 		  m_sndmono(*this, "sndmono"),
 		  m_sndleft(*this, "sndleft"),
 		  m_sndright(*this, "sndright"),
@@ -227,7 +226,7 @@ private:
 	required_device<apple2_common_device> m_a2common;
 //  required_device<apple2_host_device> m_a2host;
 	required_device<apple2_gameio_device> m_gameio;
-	required_device<speaker_sound_device> m_speaker;
+	required_device<apple2gs_output_device> m_sndout;
 	required_device<speaker_device> m_sndmono, m_sndleft, m_sndright;
 	memory_view m_upperbank, m_upperaux, m_upper00, m_upper01;
 	required_device<address_map_bank_device> m_c300bank;
@@ -501,22 +500,38 @@ private:
 
 	bool m_last_speed = false;
 
-	// Sound GLU: one bidirectional holding latch, no CPU ready connection.
-	// Host work uses DOC E-high. The register sample at E-fall and the
-	// following data hold are separate events on the DOC's shared clock.
+	// Sound GLU: a CPU access leaves one request, and the CPU never waits for it.
+	// A transfer runs in the half of a DOC slot in which the DOC's E clock is high.
+	// No document shows the inside of the GLU. These times, in ns from the rise of E,
+	// agree with Ian Brumby's DOCGRADE disk: its ROM 01 limits and the results that it
+	// holds from ROM 01 and ROM 03 machines, whose DOC clocks are half a 7M cycle apart.
+	//   COMMIT: before the rise. A later request gets the next slot.
+	//   ROW:    DOC setup time, 350 ns before E falls. Low pointer byte, data byte and mode are fixed.
+	//   DATA:   before ROW. A byte that the CPU stores later is too late: the DOC's last wave byte is still on the bus.
+	//   COLUMN: one DOC clock after ROW. High pointer byte is fixed.
+	//   END:    a 150 ns RAM has its data ready. Pointer moves, and a new request can start.
+	static constexpr unsigned SNDGLU_COMMIT = 225;
+	static constexpr unsigned SNDGLU_ROW = 210;
+	static constexpr unsigned SNDGLU_DATA = 85;
+	//   ZIP:    a ZIP GSX in the CPU socket makes every request this much later (27 to 104 agree with a real card).
+	static constexpr unsigned SNDGLU_ZIP = 65;
+	static constexpr unsigned SNDGLU_COLUMN = 350;
+	static constexpr unsigned SNDGLU_END = 396;
 	u8 m_sndglu_ctrl = 0x0f;
 	u16 m_sndglu_addr = 0;
 	int m_sndglu_dummy_read = 0;
-	attotime m_sndglu_busy_until;
-	attotime m_sndglu_transfer_at, m_sndglu_host_rise;
+	attotime m_sndglu_busy_until, m_sndglu_host_rise;
 	u64 m_sndglu_host_fall = 0;
-	bool m_sndglu_landed = false, m_sndglu_addr_locked = false;
+	u8 m_sndglu_strobes = 0; // 1: low pointer byte taken, 2: both taken
 	u16 m_sndglu_lock_addr = 0;
 	bool m_snd_demux = false;
 	bool m_sndglu_pending = false;
 	bool m_sndglu_pend_read = false;
 	bool m_sndglu_pend_ram = false;
 	bool m_sndglu_pend_auto = false;
+	bool m_sndglu_pend_fetch = false; // a late write left the DOC's fetch in the read latch
+	bool m_sndglu_pend_lost = false;
+	bool m_sndglu_pend_late = false; // the wave byte goes out in place of the CPU's byte
 	u16 m_sndglu_pend_addr = 0;
 	u8 m_sndglu_pend_data = 0;
 	emu_timer *m_sndglu_timer = nullptr;
@@ -527,11 +542,10 @@ private:
 	attotime bt_at(u64 t) const;
 	bool sndglu_service();
 	bool sndglu_service(attotime time);
+	bool sound_idle_access(u32 address);
 	void sndglu_ctrl_write(u8 data);
 	void sndglu_arm(bool is_read, u8 data, attotime request);
-	void sndglu_merge(bool is_read, attotime request);
-	void sndglu_set_deadline();
-	void sndglu_schedule();
+	u8 sndglu_reg_read();
 	void sndglu_reg_write(u8 data);
 	void sndglu_commit();
 	// $C03D register write judged at the bus time bt_access computes (the
@@ -542,8 +556,8 @@ private:
 	u8 m_glu_hold_data = 0;
 	u64 m_snd_slot = 0;
 	bool m_snd_force_on = false;
-	void sndglu_apply_vca();
-	float m_snd_gain_mono = -1.0f, m_snd_gain_side = -1.0f, m_snd_vca = -1.0f;
+	void sndglu_select_output();
+	float m_snd_gain_mono = -1.0f, m_snd_gain_side = -1.0f;
 	TIMER_CALLBACK_MEMBER(sndglu_commit_cb);
 
 	class trace_state;
@@ -634,6 +648,7 @@ private:
 	int m_accel_stage = 0;
 	u32 m_accel_speed = 0;
 	u8 m_accel_slotspk = 0, m_accel_gsxsettings = 0, m_accel_percent = 0;
+	u32 accel_speed() const;
 
 	// TransWarp GS: the accelerator of the CPU type setting when the
 	// "Accelerator" setting is TransWarp GS
@@ -643,6 +658,8 @@ private:
 	u8 m_twgs_fw[0x200];
 	void twgs_build_firmware();
 	void twgs_reset_config();
+	void twgs_reset();
+	void twgs_kernel_reset();
 	void twgs_speed_index(int index);
 	int twgs_cur_index();
 	u16 twgs_index_freq(int index);
@@ -694,6 +711,7 @@ private:
 	static constexpr u64 BT_CLK = 1056;
 	static constexpr u64 BT_PER_SEC = 15'120'000'000; // 14.318181 MHz * 1056
 	static constexpr u64 BT_FAST = 5 * BT_CLK;
+	static constexpr u64 bt_ticks(u64 speed) { return (BT_PER_SEC + speed / 2) / speed; } // in one cycle
 	static constexpr u64 BT_REFRESH_PERIOD = 50 * BT_CLK;
 	static constexpr u64 BT_REFRESH = 5 * BT_CLK;
 	static constexpr u64 BT_MEGA = 14 * BT_CLK;
@@ -732,10 +750,13 @@ private:
 	u64 m_bt_charged = 0, m_bt_idx = 0;
 	u32 m_bt_ipc = 0;       // the code block of the instruction (BTP_PCS entry)
 	u64 m_bt_fanchor = 0, m_bt_busfree = 0, m_bt_slot = 0;
+	u64 m_bt_refreshed = 0, m_bt_ramend = 0; // last refresh request that is done, end of the last fast RAM cycle
 	bool m_bt_slot_ok = false;
 	u64 m_bt_wbuf[4] = { 0, 0, 0, 0 };
 	int m_bt_wcount = 0;
 	bool m_zip_write_ph0 = false;
+	u64 m_zip_resume = 0; // time that the card clock needs to return after a Sound GLU read
+	bool zip_present() const { return m_accel_present && !m_twgs; }
 
 	u64 zip_write_ready() const { return m_bt_wbuf[0] + (m_zip_write_ph0 ? sndglu_slot_len(m_bt_wbuf[0]) : 0); }
 	std::unique_ptr<u32[]> m_zip_tag;
@@ -911,7 +932,7 @@ private:
 	int mega_observed_access(u32 address, int type, u8 &data);
 	bool mega_slow_keyglu(u32 address, int type, u8 &data, int &cycles);
 	bool mega_selected(u32 address, bool write);
-	void mega_transfer(u32 address, bool read, u8 &data, attotime when, int bank = -1, bool zip_opcode = false, u64 raw_end = 0);
+	void mega_transfer(u32 address, bool read, u8 &data, u64 end, int bank = -1, bool zip_opcode = false);
 	bool m_mega_observe = false, m_mega_waiting = false;
 	// Observer delivery only. CPU/cache/write-buffer timing remains the
 	// validated path; these records carry its already calculated bus ends.
@@ -923,22 +944,16 @@ private:
 	u32 m_slow_keyglu_address = 0;
 	int m_slow_keyglu_cycles = 0;
 	std::array<attotime, MEGA_OBSERVER_QUEUE> m_observer_time{}, m_observer_high_time{};
-	std::array<attotime, MEGA_OBSERVER_QUEUE> m_observer_origin_time{};
-	std::array<u64, MEGA_OBSERVER_QUEUE> m_observer_tick{}, m_observer_period{}, m_observer_divisor{};
-	std::array<u64, MEGA_OBSERVER_QUEUE> m_observer_origin_tick{};
-	attotime m_observer_epoch_time;
-	u64 m_observer_epoch_tick = 0, m_observer_epoch_period = 0, m_observer_epoch_divisor = 1;
+	std::array<u64, MEGA_OBSERVER_QUEUE> m_observer_tick{};
 	u64 m_observer_first_tick = 0;
 	attotime m_observer_cpu_stop_time;
 	unsigned m_observer_head = 0, m_observer_count = 0;
 	bool m_observer_held = false, m_observer_read_pending = false, m_observer_high = true;
 	bool m_as_observer_pending = false, m_as_observer_blocked = false;
 	attotime m_observer_first_end;
-	u64 m_observer_cpu_stop_cycles = 0;
 	bool m_observer_cpu_released = false;
 	emu_timer *m_observer_timer = nullptr;
 	void observer_schedule();
-	attotime observer_at(unsigned entry, u64 ticks) const;
 	u64 observer_ticks(attotime when) const;
 	TIMER_CALLBACK_MEMBER(observer_deliver);
 	attotime m_mega_bus_time;
@@ -1180,14 +1195,6 @@ void apple2gs_state::machine_start()
 	save_item(NAME(m_slow_keyglu_cycles));
 	save_item(NAME(m_observer_high_time));
 	save_item(NAME(m_observer_tick));
-	save_item(NAME(m_observer_origin_time));
-	save_item(NAME(m_observer_origin_tick));
-	save_item(NAME(m_observer_period));
-	save_item(NAME(m_observer_divisor));
-	save_item(NAME(m_observer_epoch_time));
-	save_item(NAME(m_observer_epoch_tick));
-	save_item(NAME(m_observer_epoch_period));
-	save_item(NAME(m_observer_epoch_divisor));
 	save_item(NAME(m_observer_first_tick));
 	save_item(NAME(m_observer_cpu_stop_time));
 	save_item(NAME(m_observer_head));
@@ -1198,7 +1205,6 @@ void apple2gs_state::machine_start()
 	save_item(NAME(m_observer_read_pending));
 	save_item(NAME(m_as_observer_pending));
 	save_item(NAME(m_as_observer_blocked));
-	save_item(NAME(m_observer_cpu_stop_cycles));
 	save_item(NAME(m_observer_cpu_released));
 	// KEYGLU's two clock domains also need zero-time bus continuations.
 	m_maincpu->enable_bus_wait();
@@ -1223,6 +1229,7 @@ void apple2gs_state::machine_start()
 	m_a2bus->set_m2b0_slot_mask(m_is_rom3 ? 0x7e : 0x08);
 	m_maincpu->set_bus_hook(m_mega_observe ? g65816_device::bus_hook_delegate(&apple2gs_state::mega_observed_access, this) :
 											 g65816_device::bus_hook_delegate(&apple2gs_state::bt_access, this));
+	m_maincpu->set_idle_access(g65816_device::idle_access_delegate(&apple2gs_state::sound_idle_access, this));
 	if (m_mega_observe)
 		m_a2bus->set_dma_observer([this](u32 address, bool read, u8 &data)
 		{
@@ -1235,7 +1242,6 @@ void apple2gs_state::machine_start()
 			}
 		});
 	m_speaker_state = 0;
-	m_speaker->level_w(m_speaker_state);
 	m_upperbank.select(0);
 	m_upperaux.select(0);
 	m_upper00.select(0);
@@ -1260,11 +1266,6 @@ void apple2gs_state::machine_start()
 	std::fill(std::begin(m_megaii_ram), std::end(m_megaii_ram), 0);
 
 	std::fill(std::begin(m_glu_regs), std::end(m_glu_regs), 0);
-
-	// The one-bit speaker is full scale into the summer. The $C03C nibble is the
-	// VCA after that sum, applied in sndglu_apply_vca().
-	static const double click[2] = { 0.0, 1.0 };
-	m_speaker->set_levels(2, click);
 
 	// precalculate joystick time constants
 	m_x_calibration = attotime::from_nsec(10800).as_double();
@@ -1369,16 +1370,17 @@ void apple2gs_state::machine_start()
 	save_item(NAME(m_sndglu_addr));
 	save_item(NAME(m_sndglu_dummy_read));
 	save_item(NAME(m_sndglu_busy_until));
-	save_item(NAME(m_sndglu_transfer_at));
 	save_item(NAME(m_sndglu_host_rise));
 	save_item(NAME(m_sndglu_host_fall));
-	save_item(NAME(m_sndglu_landed));
-	save_item(NAME(m_sndglu_addr_locked));
+	save_item(NAME(m_sndglu_strobes));
 	save_item(NAME(m_sndglu_lock_addr));
 	save_item(NAME(m_sndglu_pending));
 	save_item(NAME(m_sndglu_pend_read));
 	save_item(NAME(m_sndglu_pend_ram));
 	save_item(NAME(m_sndglu_pend_auto));
+	save_item(NAME(m_sndglu_pend_fetch));
+	save_item(NAME(m_sndglu_pend_lost));
+	save_item(NAME(m_sndglu_pend_late));
 	save_item(NAME(m_sndglu_pend_addr));
 	save_item(NAME(m_sndglu_pend_data));
 	save_item(NAME(m_last_speed));
@@ -1429,10 +1431,13 @@ void apple2gs_state::machine_start()
 	save_item(NAME(m_bt_idx));
 	save_item(NAME(m_bt_ipc));
 	save_item(NAME(m_bt_fanchor));
+	save_item(NAME(m_bt_refreshed));
+	save_item(NAME(m_bt_ramend));
 	save_item(NAME(m_bt_busfree));
 	save_item(NAME(m_bt_wbuf));
 	save_item(NAME(m_bt_wcount));
 	save_item(NAME(m_zip_write_ph0));
+	save_item(NAME(m_zip_resume));
 	save_item(NAME(m_bt_twslow));
 	save_item(NAME(m_zip_mask));
 	save_item(NAME(m_zip_size));
@@ -1762,7 +1767,6 @@ void apple2gs_state::machine_reset()
 	m_slow_counter = 0;
 
 	// always assert full speed on reset
-	m_maincpu->set_unscaled_clock(A2GS_2_8M);
 	m_last_speed = true;
 	m_zip_ramrd = m_zip_ramwrt = m_zip_altzp = false;
 	m_zip_store80 = m_zip_page2 = m_zip_hires = false;
@@ -1779,19 +1783,12 @@ void apple2gs_state::machine_reset()
 	m_sndglu_dummy_read = 0;
 	m_sndglu_busy_until = attotime::zero;
 	m_sndglu_pending = false;
-	m_sndglu_pend_read = false;
-	m_sndglu_landed = m_sndglu_addr_locked = false;
-	m_sndglu_pend_ram = false;
-	m_sndglu_pend_auto = false;
-	m_sndglu_pend_addr = 0;
-	m_sndglu_pend_data = 0;
 	m_sndglu_timer->adjust(attotime::never);
 	if (m_trace) m_trace->reset();
 	m_snd_demux = ioport("snd_demux")->read() != 0;
 	m_doc->set_output_filter_enabled(!m_snd_demux);
-	m_doc->set_volume_knee(ioport("doc_volume_law")->read() != 0);
-	m_snd_vca = -1.0f;
-	sndglu_apply_vca();
+	sndglu_select_output();
+	m_sndout->volume_w(m_sndglu_ctrl & 0x0f);
 
 	m_b0_0000bank.select(0);
 	m_e0_0000bank.select(0);
@@ -1880,16 +1877,7 @@ void apple2gs_state::machine_reset()
 		m_accel_gsxsettings = 0;
 		m_accel_slotspk = 0;
 		m_accel_percent = 0;
-		if (m_twgs_real)
-		{
-			std::fill(std::begin(m_twgs_tag), std::end(m_twgs_tag), 0);
-			m_twgs_serial = 0;
-			m_twgs_nvram->cs_write(0);
-			m_twgs_boot = true;
-			twgs_set_config(0x06);
-		}
-		else
-			twgs_reset_config();
+		twgs_reset();
 	}
 	if (m_twgs_real || (m_mega_observe && m_twgs))
 	{
@@ -1902,18 +1890,7 @@ void apple2gs_state::machine_reset()
 				if (m_twgs_stream_owned)
 					twgs_kernel_schedule();
 			});
-		if (cold_start)
-		{
-			m_twgs_kernel = twgs_decoded::slot_timing<TWGS_TIME_SCALE>{};
-			m_twgs_kernel_started = false;
-			m_twgs_transaction = m_twgs_retired = m_twgs_visible = 0;
-			m_twgs_unemitted_cycles = 0;
-			m_twgs_cycle_charge = 0;
-		}
-		if (!m_twgs_real)
-			m_twgs_kernel.c.fpga.clock_full(0xbc0000, false, m_twgs_config, false);
-		m_twgs_access_pending = m_twgs_access_suspended = false;
-		m_twgs_kernel.pending = false;
+		twgs_kernel_reset();
 		m_maincpu->set_memory_hook(m_twgs ? g65816_device::memory_hook_delegate(&apple2gs_state::twgs_memory, this) : g65816_device::memory_hook_delegate());
 		m_maincpu->set_cached_access(m_twgs ? g65816_device::cached_access_delegate(&apple2gs_state::twgs_cached_access, this) : g65816_device::cached_access_delegate());
 		m_maincpu->set_internal_hook(m_twgs_kernel_on ? g65816_device::internal_hook_delegate(&apple2gs_state::twgs_internal, this) : g65816_device::internal_hook_delegate());
@@ -1984,6 +1961,14 @@ void apple2gs_state::lower_irq(int irq)
 	}
 }
 
+// Bits 4-7 of $C05D take that many sixteenths off the ZipGS clock. A real 10 MHz card runs
+// at 9.4 MHz with $10 and at 0.6 MHz with $F0. A cycle is a whole number of BT ticks.
+u32 apple2gs_state::accel_speed() const
+{
+	const u64 cycle = bt_ticks(m_accel_speed * u64(16 - (m_accel_percent >> 4)) / 16);
+	return (BT_PER_SEC + cycle / 2) / cycle;
+}
+
 void apple2gs_state::update_speed()
 {
 	if (m_as_model)
@@ -1996,7 +1981,6 @@ void apple2gs_state::update_speed()
 			return;
 		}
 		m_last_speed = true;
-		m_maincpu->set_unscaled_clock(speed);
 		bt_setup(speed);
 		return;
 	}
@@ -2005,15 +1989,13 @@ void apple2gs_state::update_speed()
 		// Keep the accounting clock fixed at the card oscillator / 4. Actual
 		// slow/fast selection and transition latency come from the GALs.
 		m_last_speed = true;
-		if (m_maincpu->unscaled_clock() != m_accel_speed)
-			m_maincpu->set_unscaled_clock(m_accel_speed);
-		if (m_bt_mode != BT_TWGS || m_bt_cycle != BT_PER_SEC / m_accel_speed)
+		if (m_maincpu->unscaled_clock() != m_accel_speed || m_bt_mode != BT_TWGS || m_bt_cycle != bt_ticks(m_accel_speed))
 			bt_setup(m_accel_speed);
 		return;
 	}
 	const bool isfast = (m_speed & SPEED_HIGH) && !(m_speed & m_motors_active);
 	const bool noaccel = !m_accel_fast || m_accel_temp_slowdown;
-	u32 new_speed = m_accel_speed;
+	u32 new_speed = accel_speed();
 
 	if (isfast && noaccel)
 	{
@@ -2032,7 +2014,6 @@ void apple2gs_state::update_speed()
 	}
 
 	m_last_speed = (new_speed != A2GS_1M.value());
-	m_maincpu->set_unscaled_clock(new_speed, !m_last_speed); // re-align with PH0
 	bt_setup(new_speed);
 }
 
@@ -2153,6 +2134,36 @@ void apple2gs_state::twgs_build_firmware()
 			}
 		}
 	}
+}
+
+// At each reset the card's ROM starts again. After a warm reset it skips its cold start,
+// because word 6 of the X2444 then still has the mark $AE.
+void apple2gs_state::twgs_reset()
+{
+	if (m_twgs_real)
+	{
+		std::fill(std::begin(m_twgs_tag), std::end(m_twgs_tag), 0);
+		m_twgs_serial = 0;
+		m_twgs_nvram->cs_write(0);
+		m_twgs_boot = true;
+		twgs_set_config(0x06);
+	}
+	else
+		twgs_reset_config();
+}
+
+// A reset lasts far longer than a transfer, and the card's GALs are clocked during it. So
+// the CPU starts with an idle bus: a transfer that the reset broke off must not answer it.
+void apple2gs_state::twgs_kernel_reset()
+{
+	m_twgs_kernel = twgs_decoded::slot_timing<TWGS_TIME_SCALE>{};
+	m_twgs_kernel_started = false;
+	m_twgs_transaction = m_twgs_retired = m_twgs_visible = 0;
+	m_twgs_unemitted_cycles = 0;
+	m_twgs_cycle_charge = 0;
+	if (!m_twgs_real)
+		m_twgs_kernel.c.fpga.clock_full(0xbc0000, false, m_twgs_config, false);
+	m_twgs_access_pending = m_twgs_access_suspended = false;
 }
 
 // ResetTW: the settings of the TWGS control panel (here: the machine configuration)
@@ -2589,7 +2600,12 @@ void apple2gs_state::twgs_kernel_cycle(u32 address, int type, u8 &data)
 	{
 		t.x4 = (BT_PER_SEC * TWGS_TIME_SCALE) / (u64(m_accel_speed) * 4);
 		t.c.mask = m_twgs_mask;
-		t.start(twgs_ticks(m_maincpu->local_time()));
+		// A keyboard reset comes from another processor, whose time can be ahead of
+		// the CPU's. No clock edge can be in the past, so the CPU waits for the rest.
+		const u64 local = twgs_ticks(m_maincpu->local_time());
+		const u64 first = std::max(local, twgs_ticks(machine().scheduler().base_time()));
+		t.start(first);
+		m_twgs_cycle_charge += first - local;
 		m_twgs_kernel_started = true;
 	}
 	if (!m_twgs_access_pending)
@@ -2779,7 +2795,7 @@ void apple2gs_state::twgs_drain(unsigned count)
 		if (m_mega_observe && mega_selected(m_twgs_waddr[0], true))
 		{
 			u8 data = m_twgs_wdata[0];
-			mega_transfer(m_twgs_waddr[0], false, data, bt_at(m_twgs_wend[0]));
+			mega_transfer(m_twgs_waddr[0], false, data, m_twgs_wend[0]);
 		}
 		--m_twgs_wcount;
 		for (unsigned i = 0; i < m_twgs_wcount; ++i)
@@ -3151,7 +3167,7 @@ void apple2gs_state::as_schedule()
 	}
 	const auto &front = m_as_fifo.entries[m_as_fifo.head];
 	const bool observed = m_mega_observe && (front.io ? as_io_class(front.address, true) == BC_MEGA : front.slow_address != 0xffffffff);
-	const attotime when = bt_at(front.end) - (observed ? bt_at(7 * BT_CLK) : attotime::zero);
+	const attotime when = bt_at(front.end - (observed ? 7 * BT_CLK : 0));
 	const attotime now = machine().time();
 	if (observed)
 	{
@@ -3177,9 +3193,8 @@ void apple2gs_state::as_flush(u64 time)
 		{
 			// Only an observed Mega II head is prepared at A. Every other
 			// FIFO entry retires at its own F, never through lookahead.
-			const attotime due = bt_at(front.end) - (observed ? bt_at(7 * BT_CLK) : attotime::zero);
 			const u64 tick = front.end - (observed ? 7 * BT_CLK : 0);
-			if (m_as_observer_pending || tick > time || due > at || (observed && m_maincpu->executing()))
+			if (m_as_observer_pending || tick > time || bt_at(tick) > at || (observed && m_maincpu->executing()))
 				break;
 		}
 		else if (front.end > time)
@@ -3192,7 +3207,7 @@ void apple2gs_state::as_flush(u64 time)
 		if (observed)
 		{
 			m_as_observer_pending = true;
-			mega_transfer(entry.address, false, entry.data, bt_at(entry.end));
+			mega_transfer(entry.address, false, entry.data, entry.end);
 			break;
 		}
 		m_as_fifo.retire(entry);
@@ -3436,7 +3451,7 @@ bool apple2gs_state::as_access(u32 address, int type, u8 &data, int &cycles)
 			// Prepare A now. The observer's F callback performs the actual
 			// read, including KEYGLU's chronological latch rendezvous.
 			data = 0xff;
-			mega_transfer(address, true, data, bt_at(end));
+			mega_transfer(address, true, data, end);
 		}
 		else
 			data = space.read_byte(address);
@@ -3528,6 +3543,7 @@ void apple2gs_state::bt_config()
 	// GAL1/GAL2 write service adds no whole motherboard clocks.
 	m_bt_wcount = 0;
 	m_zip_write_ph0 = false;
+	m_zip_resume = 0;
 	m_bt_busfree = 0;
 	m_bt_fanchor = 0;
 }
@@ -3540,23 +3556,25 @@ void apple2gs_state::bt_setup(u32 speed)
 	if (m_as_model)
 		mode = BT_APPLESQUEEZER;
 	const u64 cycle =
-		((mode == BT_ZIP) || (mode == BT_TWGS) || (mode == BT_NATIVE) || (mode == BT_APPLESQUEEZER)) ? (BT_PER_SEC / speed) : BT_FAST;
-	if (m_mega_observe && !m_twgs_kernel_on && !m_as_model && m_bt_mode != BT_OFF && m_observer_epoch_period &&
-		m_maincpu->bus_instruction_active() && cycle != m_bt_cycle)
+		((mode == BT_ZIP) || (mode == BT_TWGS) || (mode == BT_NATIVE) || (mode == BT_APPLESQUEEZER)) ? bt_ticks(speed) : BT_FAST;
+	if (m_mega_observe && !m_twgs_kernel_on && !m_as_model && m_bt_mode != BT_OFF && m_maincpu->bus_instruction_active() && cycle != m_bt_cycle)
 	{
 		// A ZipGS temporary slowdown may expire between the bytes of one
 		// 65816 word store (Instruction Manual v1.04, temporary slowdowns).
 		// Its completed motherboard edge cannot move when the local clock
 		// changes. Reinterpreting all earlier accesses with the new stride
 		// would schedule the high byte in the low byte's already used PH0.
-		const u64 boundary = m_bt_istart + m_bt_idx * m_bt_cycle + m_bt_istall;
-		m_observer_epoch_time = apple2gs_observer::at(
-			boundary, m_observer_epoch_time, m_observer_epoch_tick, m_observer_epoch_period, m_observer_epoch_divisor);
-		m_observer_epoch_tick = boundary;
-		m_observer_epoch_period = m_maincpu->cycles_to_attotime(1).attoseconds();
-		m_observer_epoch_divisor = cycle;
-		m_bt_istart = apple2gs_observer::rebase(m_bt_istart, m_bt_idx, m_bt_cycle, cycle);
+		m_bt_istart = m_bt_istart + m_bt_idx * m_bt_cycle - m_bt_idx * cycle;
 	}
+	// A CPU cycle lasts exactly as long as a cycle of this model, so the two never drift apart.
+	// At 1 MHz it is the mean of the 65 Mega II cycles in a line, in step with PH0. The decoded
+	// TransWarp GS counts the card's own clock, which is a whole number of Hz.
+	if (m_twgs_kernel_on && mode == BT_TWGS)
+		m_maincpu->set_exact_clock(speed, 0);
+	else if (mode == BT_OFF)
+		m_maincpu->set_exact_clock(speed, bt_at(BT_LINE).attoseconds() / 65, true);
+	else
+		m_maincpu->set_exact_clock(speed, bt_at(cycle).attoseconds());
 	m_bt_mode = mode;
 	m_bt_cycle = cycle;
 	m_bt_twslow = false;
@@ -3570,6 +3588,7 @@ void apple2gs_state::bt_setup(u32 speed)
 		m_bt_slow = false;
 	m_bt_wcount = 0;
 	m_zip_write_ph0 = false;
+	m_zip_resume = 0;
 }
 
 void apple2gs_state::bt_control()
@@ -3593,22 +3612,28 @@ void apple2gs_state::bt_control()
 
 u64 apple2gs_state::bt_fast(u64 t, bool refresh)
 {
-	u64 b = (t <= m_bt_fanchor) ? m_bt_fanchor : m_bt_fanchor + ((t - m_bt_fanchor + BT_FAST - 1) / BT_FAST) * BT_FAST;
+	const auto boundary = [this](u64 x)
+	{
+		return (x <= m_bt_fanchor) ? m_bt_fanchor : m_bt_fanchor + ((x - m_bt_fanchor + BT_FAST - 1) / BT_FAST) * BT_FAST;
+	};
+	u64 b = boundary(t);
+	const u64 request = (b / BT_REFRESH_PERIOD) * BT_REFRESH_PERIOD;
 	if (refresh)
 	{
-		const u64 r = (b / BT_REFRESH_PERIOD) * BT_REFRESH_PERIOD;
-		u64 wait = 0;
-		if (b < r + BT_REFRESH)
-			wait = r + BT_REFRESH;
-		else if (b + BT_FAST > r + BT_REFRESH_PERIOD)
-			wait = r + BT_REFRESH_PERIOD + BT_REFRESH;
-		if (wait)
+		// A refresh waits for the end of a RAM cycle, then takes one cycle itself. That makes
+		// a CPU cycle 700 ns long in place of 350 (Technical Note 68, table 1).
+		if (request > m_bt_refreshed)
 		{
-			m_btc[BTC_REFRESH]++;
-			b = wait;
-			m_bt_fanchor = b;
+			const u64 end = boundary(std::max(request, m_bt_ramend)) + BT_REFRESH;
+			if (end > b)
+			{
+				m_btc[BTC_REFRESH]++;
+				b = end;
+			}
 		}
+		m_bt_ramend = b + BT_FAST;
 	}
+	m_bt_refreshed = std::max(m_bt_refreshed, request); // no delay beside a ROM cycle (Lowry FPI notes p.17)
 	m_btc[BTC_FAST]++;
 	m_bt_slot = b;
 	return b + BT_FAST;
@@ -3629,6 +3654,8 @@ u64 apple2gs_state::bt_mega(u64 t)
 	const u64 len = ((b % BT_LINE) == 64 * BT_MEGA) ? BT_MEGA_LAST : BT_MEGA;
 	m_btc[BTC_MEGA]++;
 	m_bt_fanchor = b + len;
+	// A refresh runs while PH0 is low (Lowry FPI notes p.24). Later requests wait for the end of the cycle.
+	m_bt_refreshed = std::max(m_bt_refreshed, (b / BT_REFRESH_PERIOD) * BT_REFRESH_PERIOD);
 	m_bt_slot = b;
 	return b + len;
 }
@@ -3672,19 +3699,6 @@ u64 apple2gs_state::bt_instruction(u32 pc)
 		m_bt_resync = false;
 		m_bt_istart = u64(m_maincpu->local_time().as_double() * double(BT_PER_SEC));
 		m_bt_frac = 0;
-		if (m_mega_observe)
-		{
-			// BT is the existing cycle-accounting coordinate. Its stock
-			// 5280 ticks imply 2863636.363636 Hz; MAME's CPU clock is the
-			// integer 2863636 Hz. Anchor observer deadlines to the SAME
-			// accumulated CPU period, not a second absolute clock that
-			// eventually places an undelivered edge in the scheduler's past.
-			// This changes no CPU/cache charge or card-absent bus arithmetic.
-			m_observer_epoch_time = m_maincpu->local_time();
-			m_observer_epoch_tick = m_bt_istart;
-			m_observer_epoch_period = m_maincpu->cycles_to_attotime(1).attoseconds();
-			m_observer_epoch_divisor = m_bt_cycle;
-		}
 	}
 	else
 	{
@@ -4051,7 +4065,7 @@ bool apple2gs_state::mega_selected(u32 address, bool write)
 	return write && as_shadowed(address);
 }
 
-void apple2gs_state::mega_transfer(u32 address, bool read, u8 &data, attotime when, int bank, bool zip_opcode, u64 raw_end)
+void apple2gs_state::mega_transfer(u32 address, bool read, u8 &data, u64 end, int bank, bool zip_opcode)
 {
 	if (machine().side_effects_disabled())
 		return;
@@ -4070,15 +4084,9 @@ void apple2gs_state::mega_transfer(u32 address, bool read, u8 &data, attotime wh
 	m_observer_flags[tail] = read | (bool(bank) << 1) | (blocking << 2) | ((m_as_observer_pending && !read) << 3) |
 		((read && m_bt_mode == BT_ZIP && zip_cacheable(address)) << 4) | ((read && m_bt_mode == BT_TWGS && m_twgs_access_cacheable) << 5) |
 		((read && m_as_model) << 6) | (zip_opcode << 7);
-	// Capture both endpoints and their clock conversion now: a queued
-	// posted write retains its epoch when software changes the CPU clock.
-	m_observer_tick[tail] = raw_end ? raw_end : observer_ticks(when);
-	m_observer_period[tail] = raw_end ? m_observer_epoch_period : 0;
-	m_observer_divisor[tail] = raw_end ? m_observer_epoch_divisor : 1;
-	m_observer_origin_time[tail] = m_observer_epoch_time;
-	m_observer_origin_tick[tail] = m_observer_epoch_tick;
-	m_observer_time[tail] = raw_end ? observer_at(tail, raw_end) : when;
-	m_observer_high_time[tail] = raw_end ? observer_at(tail, raw_end - 7 * BT_CLK) : when - bt_at(7 * BT_CLK);
+	m_observer_tick[tail] = end;
+	m_observer_time[tail] = bt_at(end);
+	m_observer_high_time[tail] = bt_at(end - 7 * BT_CLK);
 	if (blocking)
 	{
 		m_observer_read_pending = read;
@@ -4087,12 +4095,6 @@ void apple2gs_state::mega_transfer(u32 address, bool read, u8 &data, attotime wh
 	if (m_maincpu->executing())
 		m_maincpu->synchronize_after_bus();
 	observer_schedule();
-}
-
-attotime apple2gs_state::observer_at(unsigned entry, u64 ticks) const
-{
-	return apple2gs_observer::at(
-		ticks, m_observer_origin_time[entry], m_observer_origin_tick[entry], m_observer_period[entry], m_observer_divisor[entry]);
 }
 
 u64 apple2gs_state::observer_ticks(attotime when) const
@@ -4114,11 +4116,9 @@ void apple2gs_state::observer_schedule()
 			for (unsigned n = 16; n; --n)
 			{
 				const unsigned i = (m_observer_head + MEGA_OBSERVER_QUEUE + 1 - n) % MEGA_OBSERVER_QUEUE;
-				osd_printf_error("OBSERVER_HISTORY i=%u a=%06x flags=%x raw=%llu A=%s F=%s epoch=%llu/%s period=%llu divisor=%llu\n", i,
-					m_observer_address[i], m_observer_flags[i], (unsigned long long)m_observer_tick[i],
-					m_observer_high_time[i].as_string(15), m_observer_time[i].as_string(15), (unsigned long long)m_observer_origin_tick[i],
-					m_observer_origin_time[i].as_string(15), (unsigned long long)m_observer_period[i],
-					(unsigned long long)m_observer_divisor[i]);
+				osd_printf_error("OBSERVER_HISTORY i=%u a=%06x flags=%x raw=%llu A=%s F=%s\n", i, m_observer_address[i],
+					m_observer_flags[i], (unsigned long long)m_observer_tick[i], m_observer_high_time[i].as_string(15),
+					m_observer_time[i].as_string(15));
 			}
 			osd_printf_error("OBSERVER_ACCOUNT head=%u count=%u start=%llu idx=%u stall=%llu frac=%llu cprev=%llu active=%llu\n",
 				m_observer_head, m_observer_count, (unsigned long long)m_bt_istart, m_bt_idx, (unsigned long long)m_bt_istall,
@@ -4216,19 +4216,8 @@ TIMER_CALLBACK_MEMBER(apple2gs_state::observer_deliver)
 		{
 			const unsigned entry = (head + i) % MEGA_OBSERVER_QUEUE;
 			m_observer_tick[entry] += len;
-			if (m_observer_period[entry])
-			{
-				// Reconvert both edges from this entry's original epoch. Adding
-				// rounded periods would accumulate attosecond error on retries.
-				m_observer_time[entry] = observer_at(entry, m_observer_tick[entry]);
-				m_observer_high_time[entry] = observer_at(entry, m_observer_tick[entry] - 7 * BT_CLK);
-			}
-			else
-			{
-				const attotime extra = bt_at(m_observer_tick[entry]) - m_observer_time[entry];
-				m_observer_time[entry] += extra;
-				m_observer_high_time[entry] += extra;
-			}
+			m_observer_time[entry] = bt_at(m_observer_tick[entry]);
+			m_observer_high_time[entry] = bt_at(m_observer_tick[entry] - 7 * BT_CLK);
 		}
 		if (m_as_model)
 		{
@@ -4311,7 +4300,6 @@ void apple2gs_state::mega_ready(int ready)
 		m_mega_waiting = !ready;
 		if (!ready && (!m_as_model || m_observer_read_pending))
 		{
-			m_observer_cpu_stop_cycles = m_maincpu->total_cycles();
 			m_observer_cpu_stop_time = m_maincpu->local_time();
 			m_maincpu->set_bus_ready(false);
 		}
@@ -4320,12 +4308,7 @@ void apple2gs_state::mega_ready(int ready)
 			// Provisional ZipGS model (US 4,794,523 Fig.3A RDY input): a private
 			// cache cycle resumes at R's next local edge; socket credit still
 			// waits for F. Preserve the validated one-byte posting arithmetic.
-			const u64 clocks = m_maincpu->total_cycles() - m_observer_cpu_stop_cycles;
-			const attotime hold = m_maincpu->cycles_to_attotime(clocks);
-			const u64 delay = m_observer_period[m_observer_head] ?
-				apple2gs_observer::elapsed_ticks(m_maincpu->local_time() - m_observer_cpu_stop_time, m_observer_period[m_observer_head],
-					m_observer_divisor[m_observer_head]) :
-				observer_ticks(hold);
+			const u64 delay = observer_ticks(m_maincpu->local_time() - m_observer_cpu_stop_time);
 			m_bt_istall += delay;
 			m_btc[BTC_STALL_WRITE] += delay;
 			m_observer_cpu_released = true;
@@ -4431,8 +4414,8 @@ bool apple2gs_state::mega_slow_keyglu(u32 address, int type, u8 &data, int &cycl
 			m_slow_keyglu_address = address;
 			m_slow_keyglu_cycles = charge;
 		}
-		const u64 end = m_bt_mode == BT_OFF ? 0 : m_bt_slot + sndglu_slot_len(m_bt_slot);
-		mega_transfer(address, read, data, end ? bt_at(end) : m_maincpu->access_completion_time(), -1, false, end);
+		mega_transfer(address, read, data,
+			m_bt_mode == BT_OFF ? observer_ticks(m_maincpu->access_completion_time()) : m_bt_slot + sndglu_slot_len(m_bt_slot));
 		m_observer_keyglu_cycle[tail] = true;
 		if (!blocking)
 		{
@@ -4463,8 +4446,8 @@ int apple2gs_state::mega_observed_access(u32 address, int type, u8 &data)
 		if (zip_opcode)
 			m_zip_repsep_pending = false;
 		mega_transfer(address, read, data,
-			mode == BT_OFF ? m_maincpu->local_time() + m_maincpu->cycles_to_attotime(1) : bt_at(m_bt_slot + sndglu_slot_len(m_bt_slot)), -1,
-			zip_opcode, mode == BT_OFF ? 0 : m_bt_slot + sndglu_slot_len(m_bt_slot));
+			mode == BT_OFF ? observer_ticks(m_maincpu->local_time() + m_maincpu->cycles_to_attotime(1)) : m_bt_slot + sndglu_slot_len(m_bt_slot), -1,
+			zip_opcode);
 	}
 	return cycles;
 }
@@ -4477,7 +4460,12 @@ int apple2gs_state::bt_access(u32 address, int type, u8 &data)
 	if (m_bt_mode == BT_OFF)
 	{
 		if (type == g65816_device::BUS_OPCODE)
+		{
 			m_zip_repsep_pending = false;
+			m_bt_istart = u64(m_maincpu->local_time().as_double() * double(BT_PER_SEC));
+			m_bt_idx = 0;
+		}
+		m_bt_idx++;
 		return 0;
 	}
 
@@ -4518,6 +4506,16 @@ int apple2gs_state::bt_access(u32 address, int type, u8 &data)
 				charge += extra;
 			}
 		}
+	}
+
+	// On a real ZIP GSX, Sound GLU accesses in consecutive CPU cycles take consecutive slow
+	// cycles, so the card clock does not return between them.
+	const bool sound = slow && (address & 0xfffc) == 0xc03c;
+	if (!sound && m_zip_resume)
+	{
+		m_bt_istall += m_zip_resume;
+		charge += m_zip_resume;
+		m_zip_resume = 0;
 	}
 
 	const u64 t = m_bt_istart + m_bt_idx * m_bt_cycle + m_bt_istall;
@@ -4625,7 +4623,13 @@ int apple2gs_state::bt_access(u32 address, int type, u8 &data)
 			m_bt_busfree = end;
 			m_bt_wcount = 0;
 			const u64 resume = ((end + m_bt_cycle - 1) / m_bt_cycle) * m_bt_cycle + BUS_READ_RESUME * m_bt_cycle;
-			stall = resume - t - m_bt_cycle;
+			if (sound)
+			{
+				m_zip_resume = resume - end;
+				stall = std::max(end, t + m_bt_cycle) - t - m_bt_cycle;
+			}
+			else
+				stall = resume - t - m_bt_cycle;
 			page[1]++;
 			busread = true;
 			if (cacheable)
@@ -4839,7 +4843,7 @@ TIMER_DEVICE_CALLBACK_MEMBER(apple2gs_state::apple2_interrupt)
 		if (height != m_screen->height())
 		{
 			// toggle 50/60 Hz, both use 65 1M cycles per scanline
-			m_screen->configure(m_screen->width(), height, m_screen->visible_area(), HZ_TO_ATTOSECONDS(A2GS_1M.dvalue() / (65 * height)));
+			m_screen->configure(m_screen->width(), height, m_screen->visible_area(), bt_at(height * BT_LINE).attoseconds());
 			if (scanline >= height)
 				scanline -= height;
 		}
@@ -4899,7 +4903,6 @@ TIMER_DEVICE_CALLBACK_MEMBER(apple2gs_state::apple2_vgc)
 			// trigger the interrupt if enabled
 			if (m_vgcint & VGCINT_SCANLINEEN)
 			{
-				m_vgcint |= VGCINT_ANYVGCINT;
 				raise_irq(IRQS_SCAN);
 			}
 		}
@@ -4915,7 +4918,6 @@ void apple2gs_state::rtc_vgc(int cko)
 		m_vgcint |= VGCINT_SECOND;
 		if (m_vgcint & VGCINT_SECONDENABLE)
 		{
-			m_vgcint |= VGCINT_ANYVGCINT;
 			raise_irq(IRQS_SECOND);
 		}
 	}
@@ -5105,38 +5107,20 @@ void apple2gs_state::lcrom_update()
 
 // most softswitches don't care about read vs write, so handle them here
 
-// The $C03C nibble is the amplifier after the DOC/speaker sum.
-// Step 0 is mute. No resistor values for a log taper were found, so
-// steps 1..15 are the linear fraction n/15 of full scale.
-static float sndglu_vca_gain(u8 step)
+// Called only at reset, because a new route gain drops samples. A stereo card takes
+// the DOC signal before the volume control, and the speaker bit stays on the mono path.
+void apple2gs_state::sndglu_select_output()
 {
-	return float(step & 0x0f) / 15.0f;
-}
-
-void apple2gs_state::sndglu_apply_vca()
-{
-	// The output choice changes only at reset. Changing a route gain while running drops output
-	// samples, so the VCA is a gain on the two sources instead.
 	const float mono = m_snd_demux ? 0.0f : 1.0f;
 	const float side = m_snd_demux ? 1.0f : 0.0f;
 	if ((mono != m_snd_gain_mono) || (side != m_snd_gain_side))
 	{
 		m_snd_gain_mono = mono;
 		m_snd_gain_side = side;
-		m_doc->set_route_gain(0, m_sndmono, 0, mono);
-		m_doc->set_route_gain(1, m_sndmono, 0, mono);
+		m_doc->set_route_gain(0, m_sndout, 0, mono);
+		m_doc->set_route_gain(1, m_sndout, 0, mono);
 		m_doc->set_route_gain(0, m_sndright, 0, side);
 		m_doc->set_route_gain(1, m_sndleft, 0, side);
-		m_speaker->set_route_gain(0, m_sndmono, 0, mono);
-		m_speaker->set_route_gain(0, m_sndleft, 0, side);
-		m_speaker->set_route_gain(0, m_sndright, 0, side);
-	}
-	const float g = sndglu_vca_gain(m_sndglu_ctrl);
-	if (g != m_snd_vca)
-	{
-		m_snd_vca = g;
-		m_doc->set_output_gain(ALL_OUTPUTS, g);
-		m_speaker->set_output_gain(ALL_OUTPUTS, g);
 	}
 }
 
@@ -5148,15 +5132,19 @@ attotime apple2gs_state::bt_at(u64 t) const
 	return attotime(secs, attoseconds_t(double(rem) * (double(ATTOSECONDS_PER_SECOND) / double(BT_PER_SEC))));
 }
 
-// SlotMaker selects the GLU during the CPU half of a Mega II cycle.
-// Writes close at select end; data reads request at select start and sample
-// at select end. The exact internal select delay is not published.
 u64 apple2gs_state::sndglu_slot() const
 {
 	if (m_snd_force_on)
 		return m_snd_slot;
 	if (m_bt_mode == BT_OFF)
-		return u64(machine().time().as_double() * double(BT_PER_SEC));
+	{
+		// At 1 MHz each access of the instruction takes one Mega II cycle.
+		// Its clock is the average rate, so it starts up to 2 ticks after its slot.
+		u64 slot = bt_mega_start(m_bt_istart - BT_MEGA / 2);
+		for (u64 n = 0; n < m_bt_idx; ++n)
+			slot += sndglu_slot_len(slot);
+		return slot;
+	}
 	const u64 t = m_bt_istart + m_bt_idx * m_bt_cycle + m_bt_istall;
 	return bt_mega_start(std::max(t, m_bt_busfree));
 }
@@ -5164,7 +5152,22 @@ u64 apple2gs_state::sndglu_slot() const
 attotime apple2gs_state::sndglu_now() const
 {
 	const u64 slot = sndglu_slot();
-	return bt_at(slot + sndglu_slot_len(slot));
+	return bt_at(slot + sndglu_slot_len(slot)) + attotime::from_nsec(zip_present() ? SNDGLU_ZIP : 0);
+}
+
+// DOCGRADE's MVN test shows that a 65C816 idle cycle (VDA=VPA=0) at an I/O address
+// is a normal access for the board. Only the speaker bit and the Sound GLU get these
+// cycles here. A TransWarp GS passes them on; twgs_internal() does that when the
+// decoded card logic runs. AppleSqueezer core 14, the one modelled here, holds them
+// back. A ZipGS passes them on (DOCGRADE's MVN test on a ROM 01 machine with a ZIP GSX).
+bool apple2gs_state::sound_idle_access(u32 address)
+{
+	if ((address & 0xffff) != 0xc030 && (address & 0xfffc) != 0xc03c)
+		return false;
+	if (m_as_model || (m_twgs && m_twgs_kernel_on))
+		return false;
+	const u8 bank = address >> 16;
+	return (bank & 0xfe) == 0xe0 || (bank < 2 && !BIT(m_shadow, 6));
 }
 
 bool apple2gs_state::sndglu_service()
@@ -5178,36 +5181,22 @@ bool apple2gs_state::sndglu_service(attotime time)
 		return false;
 	if (machine().side_effects_disabled())
 		return time < m_sndglu_busy_until;
-	// Lock address before any later CPU pointer store, then sample the
-	// transfer, then release busy. Timer dispatch may be later than all three.
-	if (!m_sndglu_addr_locked && time >= m_sndglu_host_rise + attotime::from_nsec(210))
+	// Take the pointer bytes at their strobes, before a later CPU store changes them.
+	if (m_sndglu_strobes < 1 && time >= m_sndglu_host_rise + attotime::from_nsec(SNDGLU_ROW))
 	{
-		m_sndglu_lock_addr = m_sndglu_addr;
-		m_sndglu_addr_locked = true;
+		m_sndglu_lock_addr = m_sndglu_addr & 0xff;
+		m_sndglu_strobes = 1;
 	}
-	if (!m_sndglu_landed && m_sndglu_transfer_at <= time)
+	if (m_sndglu_strobes < 2 && time >= m_sndglu_host_rise + attotime::from_nsec(SNDGLU_COLUMN))
+	{
+		m_sndglu_lock_addr |= m_sndglu_addr & 0xff00;
+		m_sndglu_strobes = 2;
+	}
+	if (time >= m_sndglu_busy_until)
 		sndglu_commit();
-	if (m_sndglu_pending && m_sndglu_busy_until <= time)
-		m_sndglu_pending = false;
-	sndglu_schedule();
 	return m_sndglu_pending;
 }
 
-void apple2gs_state::sndglu_schedule()
-{
-	if (!m_sndglu_pending)
-		m_sndglu_timer->adjust(attotime::never);
-	else
-	{
-		const attotime next = m_sndglu_landed ? m_sndglu_busy_until : m_sndglu_transfer_at;
-		const attotime left = next - machine().time();
-		m_sndglu_timer->adjust(left < attotime::zero ? attotime::zero : left);
-	}
-}
-
-// One holding latch and one request flag. These internal selection rules
-// are inferred from the board wiring and the paired NinjaTracker sequences;
-// they are not a recovered GLU netlist.
 void apple2gs_state::sndglu_ctrl_write(u8 data)
 {
 	const attotime now = sndglu_now();
@@ -5215,60 +5204,39 @@ void apple2gs_state::sndglu_ctrl_write(u8 data)
 	if (m_trace)
 		m_trace->sndglu_log_access(12, false, data);
 	m_sndglu_ctrl = data & 0x7f;
-	if (!(m_sndglu_ctrl & 0x40))
-		m_sndglu_addr &= 0xff;
-	if (m_sndglu_pending && now + attotime::from_nsec(317) < m_sndglu_host_rise)
+	if (m_sndglu_pending && now < m_sndglu_host_rise + attotime::from_nsec(SNDGLU_ROW))
 	{
-		m_sndglu_pend_ram = BIT(m_sndglu_ctrl, 6);
+		const bool ram = BIT(m_sndglu_ctrl, 6);
+		// A byte for sound RAM is lost when its RAM write has begun and the mode changes to registers.
+		if (m_sndglu_pend_ram && !ram && !m_sndglu_pend_read && now >= m_sndglu_host_rise)
+			m_sndglu_pend_lost = true;
+		m_sndglu_pend_ram = ram;
 		m_sndglu_pend_auto = BIT(m_sndglu_ctrl, 5);
-		sndglu_set_deadline();
 	}
-	sndglu_apply_vca();
+	m_sndout->volume_w(m_sndglu_ctrl & 0x0f);
 }
 
 void apple2gs_state::sndglu_arm(bool is_read, u8 data, attotime request)
 {
-	// Selected candidate: commit at the preceding DOC fetch /RAS fall,
-	// about 317 ns before E-rise. The published register/RAM pair failure
-	// constrains this edge but does not uniquely identify the internal gate.
-	const auto host = m_doc->host_cycle(request + attotime::from_nsec(317));
+	const auto host = m_doc->host_cycle(request + attotime::from_nsec(SNDGLU_COMMIT));
 	m_sndglu_host_rise = m_doc->clock_time(host.rise);
 	m_sndglu_host_fall = host.fall;
+	m_sndglu_busy_until = m_sndglu_host_rise + attotime::from_nsec(SNDGLU_END);
 	m_sndglu_pend_read = is_read;
 	m_sndglu_pend_ram = BIT(m_sndglu_ctrl, 6);
 	m_sndglu_pend_auto = BIT(m_sndglu_ctrl, 5);
+	m_sndglu_pend_fetch = m_sndglu_pend_lost = m_sndglu_pend_late = false;
 	m_sndglu_pend_addr = m_sndglu_addr;
 	m_sndglu_pend_data = data;
-	m_sndglu_addr_locked = m_sndglu_landed = false;
+	m_sndglu_strobes = 0;
+	if (m_is_rom3 && is_read)
+	{
+		// Pointer changes after the request never reached a ROM 03 read (three DOCGRADE runs by Geoff Pursell).
+		m_sndglu_lock_addr = m_sndglu_addr;
+		m_sndglu_strobes = 2;
+	}
 	m_sndglu_pending = true;
-	sndglu_set_deadline();
-}
-
-void apple2gs_state::sndglu_set_deadline()
-{
-	if (m_sndglu_pend_ram)
-	{
-		// Early-write hold completion, or worst-case -150 DRAM read data,
-		// using the DOC /RAS and the GLU-generated /CAS (not DOC /CAS).
-		m_sndglu_transfer_at = m_sndglu_host_rise + attotime::from_nsec(m_sndglu_pend_read ? 396 : 366);
-		m_sndglu_busy_until = m_sndglu_transfer_at;
-	}
-	else
-	{
-		m_sndglu_transfer_at = m_doc->clock_time(m_sndglu_host_fall);
-		m_sndglu_busy_until = m_sndglu_transfer_at + attotime::from_nsec(m_sndglu_pend_read ? 0 : 30);
-	}
-	sndglu_schedule();
-}
-
-void apple2gs_state::sndglu_merge(bool is_read, attotime request)
-{
-	if (m_sndglu_landed || request + attotime::from_nsec(317) >= m_sndglu_host_rise)
-		return;
-	m_sndglu_pend_read = is_read;
-	m_sndglu_pend_ram = BIT(m_sndglu_ctrl, 6);
-	m_sndglu_pend_auto = BIT(m_sndglu_ctrl, 5);
-	sndglu_set_deadline();
+	m_sndglu_timer->adjust(std::max(attotime::zero, m_sndglu_busy_until - machine().time()));
 }
 
 void apple2gs_state::sndglu_addr_write(u16 reg, u8 data)
@@ -5282,64 +5250,75 @@ void apple2gs_state::sndglu_addr_write(u16 reg, u8 data)
 		m_sndglu_addr = (m_sndglu_addr & 0xff) | (u16(data) << 8);
 }
 
+u8 apple2gs_state::sndglu_reg_read()
+{
+	const attotime request = sndglu_now();
+	const bool busy = sndglu_service(request);
+	if (m_trace)
+		m_trace->sndglu_log_access(13, true, 0, m_sndglu_dummy_read);
+	const u8 value = m_sndglu_dummy_read;
+	if (!busy)
+		sndglu_arm(true, 0, request);
+	else if (!m_sndglu_pend_read && request < m_sndglu_host_rise + attotime::from_nsec(m_sndglu_pend_ram ? SNDGLU_ROW : 0))
+		m_sndglu_pend_read = true; // takes the place of a write that has not begun
+	return value;
+}
+
 void apple2gs_state::sndglu_reg_write(u8 data)
 {
 	const attotime now = sndglu_now();
 	const bool busy = sndglu_service(now);
 	if (m_trace)
 		m_trace->sndglu_log_access(13, false, data);
-	m_sndglu_dummy_read = data;
-	if (busy)
+	if (!busy)
+		sndglu_arm(false, data, now);
+	else if (now < m_sndglu_host_rise + attotime::from_nsec(SNDGLU_ROW))
 	{
-		if (!m_sndglu_landed)
-		{
-			if (m_trace) m_trace->emit("Sound GLU busy: holding byte %02x for %04x replaced by %02x\n", m_sndglu_pend_data, m_sndglu_pend_addr, data);
-			if (m_trace) m_trace->sndglu_tally(m_sndglu_pend_addr, false);
-		}
+		// This byte takes the place of the access that waits. If the slot already
+		// belongs to a read, the read latch opens and keeps what the DOC fetched.
+		// Not on ROM 03: the three runs there never show a fetched byte.
+		if (m_sndglu_pend_read)
+			m_sndglu_pend_fetch = !m_is_rom3 && now + attotime::from_nsec(SNDGLU_COMMIT) >= m_sndglu_host_rise;
+		m_sndglu_pend_read = false;
+		// A ZipGS holds the byte in its write latch before the cycle begins.
+		m_sndglu_pend_late = !zip_present() && now + attotime::from_nsec(SNDGLU_DATA) >= m_sndglu_host_rise + attotime::from_nsec(SNDGLU_ROW);
 		m_sndglu_pend_data = data;
-		sndglu_merge(false, now);
-		return;
 	}
-	sndglu_arm(false, data, now);
 }
 
 void apple2gs_state::sndglu_commit()
 {
-	if (!m_sndglu_pending || m_sndglu_landed)
+	m_sndglu_pending = false;
+	const u16 addr = m_sndglu_lock_addr;
+	if (m_sndglu_pend_lost)
 		return;
-	m_sndglu_landed = true;
-	// A pointer change can redirect only before the sound-side address
-	// has been established; it cannot retroactively change a sampled byte.
-	const u16 addr = m_sndglu_addr_locked ? m_sndglu_lock_addr : m_sndglu_addr;
-	if (!m_sndglu_pend_read && (addr != m_sndglu_pend_addr))
-		if (m_trace) m_trace->emit("Sound GLU redirect: %02x for %04x went to %04x\n", m_sndglu_pend_data, m_sndglu_pend_addr, addr);
-	if (m_sndglu_pend_read)
+	m_doc->synchronize_to(m_sndglu_busy_until);
+	if (m_sndglu_pend_fetch)
+		m_sndglu_dummy_read = m_doc->wave_bus();
+	if (m_sndglu_pend_late)
+		m_sndglu_pend_data = m_doc->wave_bus();
+	if (m_sndglu_pend_ram)
 	{
-		if (m_sndglu_pend_ram)
-		{
-			m_doc->synchronize_to(m_sndglu_transfer_at);
+		if (m_sndglu_pend_read)
 			m_sndglu_dummy_read = m_docram[addr];
-		}
 		else
-			m_sndglu_dummy_read = m_doc->read_latched(addr, m_sndglu_host_fall);
+		{
+			m_docram[addr] = m_sndglu_pend_data;
+			if (!m_sndglu_pend_data)
+				m_doc->schedule_wakeup();
+			if (m_trace) ++m_trace->m_glu_ram;
+		}
 	}
-	else if (m_sndglu_pend_ram)
-	{
-		m_doc->synchronize_to(m_sndglu_transfer_at);
-		m_docram[addr] = m_sndglu_pend_data;
-		if (m_trace) ++m_trace->m_glu_ram;
-	}
+	else if (m_sndglu_pend_read)
+		m_sndglu_dummy_read = m_doc->read_latched(addr, m_sndglu_host_fall);
 	else
 	{
 		m_doc->write_latched(addr, m_sndglu_pend_data, m_sndglu_host_fall);
 		if (m_trace) m_trace->sndglu_tally(addr, true);
 	}
-	// The pointer increments only if the CPU has not stored a new address
-	// since this transfer was accepted. A store to $C03E/$C03F replaces
-	// the pointer; the completing cycle must not add one to that new value.
+	// A pointer that the CPU stored during the transfer stays as stored.
 	if (m_sndglu_pend_auto && m_sndglu_addr == m_sndglu_pend_addr)
-		m_sndglu_addr = (addr + 1) & 0xffff;
-
+		++m_sndglu_addr;
 }
 
 TIMER_CALLBACK_MEMBER(apple2gs_state::sndglu_commit_cb)
@@ -5373,7 +5352,7 @@ void apple2gs_state::do_io(int offset)
 
 		case 0x30:  // SPKR
 			m_speaker_state ^= 1;
-			m_speaker->level_w(m_speaker_state);
+			m_sndout->speaker_w(m_speaker_state, sndglu_now());
 
 			accel_temp_delay(5, (m_accel_slotspk & 1));
 			break;
@@ -5544,10 +5523,6 @@ void apple2gs_state::clear_vgcint(u8 data)
 		m_vgcint &= ~VGCINT_SCANLINE;
 		lower_irq(IRQS_SCAN);
 	}
-	if (!(m_vgcint & (VGCINT_SECOND | VGCINT_SCANLINE)))
-	{
-		m_vgcint &= ~VGCINT_ANYVGCINT;
-	}
 }
 
 u8 apple2gs_state::c000_r(offs_t offset)
@@ -5655,7 +5630,8 @@ u8 apple2gs_state::c000_r(offs_t offset)
 			return m_video->get_GS_textcol();
 
 		case 0x23:  // VGCINT
-			return m_vgcint;
+			// bit 7 is the VGC's interrupt output
+			return (m_vgcint & 0x7f) | ((m_irqmask & ((1 << IRQS_SCAN) | (1 << IRQS_SECOND))) ? VGCINT_ANYVGCINT : 0);
 
 		case 0x24:  // MOUSEDATA
 			return keydata;
@@ -5736,27 +5712,10 @@ u8 apple2gs_state::c000_r(offs_t offset)
 			}
 			// Real ROM 1 hardware test, upstream #15626: the volume nibble
 			// is write-only and bits 0-4 all read as ones.
-			return (m_sndglu_ctrl & 0x60) | 0x1f | ((m_sndglu_pending && sndglu_now() < m_sndglu_busy_until) ? 0x80 : 0);
+			return (m_sndglu_ctrl & 0x60) | 0x1f | (m_sndglu_pending ? 0x80 : 0);
 
 		case 0x3d:  // SOUNDDATA
-		{
-			if (machine().side_effects_disabled())
-				return m_sndglu_dummy_read;
-			const u64 slot = sndglu_slot();
-			// The stretched cycle adds two clocks in PH0-high (Kruszyna's
-			// measured FPI timing); selection still starts seven clocks in.
-			const attotime request = bt_at(slot + 7 * BT_CLK);
-			const attotime sample = bt_at(slot + sndglu_slot_len(slot));
-			const bool busy = sndglu_service(request);
-			if (m_trace)
-				m_trace->sndglu_log_access(13, true, 0, m_sndglu_dummy_read);
-			if (busy)
-				sndglu_merge(true, request);
-			else
-				sndglu_arm(true, 0, request);
-			sndglu_service(sample);
-			return m_sndglu_dummy_read;
-		}
+			return machine().side_effects_disabled() ? m_sndglu_dummy_read : sndglu_reg_read();
 
 		case 0x3e:  // SOUNDADRL
 			sndglu_service();
@@ -5996,16 +5955,18 @@ void apple2gs_state::c000_w(offs_t offset, u8 data)
 			break;
 
 		case 0x23:  // VGCINT
-			// clearing enable bits may clear VGCINT_ANYVGCINT
-			// but it does not clear VGCINT status bits or lower IRQs
-			if (!((m_vgcint &   (VGCINT_SECOND | VGCINT_SCANLINE))
-				& (data & (VGCINT_SECONDENABLE | VGCINT_SCANLINEEN))))
-			{
-				m_vgcint &= ~(VGCINT_ANYVGCINT);
-			}
-
-			m_vgcint &= 0xf0;
+			// clearing an enable bit drops that source's interrupt but not its status bit
+			// (the ROM self-test's handlers only clear the enables)
+			m_vgcint &= 0x70;
 			m_vgcint |= (data & 0x07);
+			if (!(data & VGCINT_SECONDENABLE))
+			{
+				lower_irq(IRQS_SECOND);
+			}
+			if (!(data & VGCINT_SCANLINEEN))
+			{
+				lower_irq(IRQS_SCAN);
+			}
 
 			break;
 
@@ -6255,6 +6216,7 @@ void apple2gs_state::c000_w(offs_t offset, u8 data)
 			if (m_accel_unlocked)
 			{
 				m_accel_percent = data;
+				update_speed();
 			}
 			do_io(offset);
 			break;
@@ -6336,9 +6298,9 @@ u8 apple2gs_state::c080_r(offs_t offset)
 			}
 			else
 			{
-				if (m_slotdevice[slot] != nullptr)
+				if (m_a2bus->get_a2bus_card(slot) != nullptr)
 				{
-					return m_slotdevice[slot]->read_c0nx(offset % 0x10);
+					return m_a2bus->get_a2bus_card(slot)->read_c0nx(offset % 0x10);
 				}
 			}
 		}
@@ -6388,9 +6350,9 @@ void apple2gs_state::c080_w(offs_t offset, u8 data)
 		}
 		else
 		{
-			if (m_slotdevice[slot] != nullptr)
+			if (m_a2bus->get_a2bus_card(slot) != nullptr)
 			{
-				m_slotdevice[slot]->write_c0nx(offset % 0x10, data);
+				m_a2bus->get_a2bus_card(slot)->write_c0nx(offset % 0x10, data);
 			}
 		}
 	}
@@ -6402,15 +6364,15 @@ u8 apple2gs_state::read_slot_rom(int slotbias, int offset)
 
 	slow_cycle();
 
-	if (m_slotdevice[slotnum] != nullptr)
+	if (m_a2bus->get_a2bus_card(slotnum) != nullptr)
 	{
 		// a bus fight here is resolved as "first-one-wins"
-		if ((m_cnxx_slot == CNXX_UNCLAIMED) && (m_slotdevice[slotnum]->take_c800()) && (!machine().side_effects_disabled()))
+		if ((m_cnxx_slot == CNXX_UNCLAIMED) && (m_a2bus->get_a2bus_card(slotnum)->take_c800()) && (!machine().side_effects_disabled()))
 		{
 			m_cnxx_slot = slotnum;
 		}
 
-		return m_slotdevice[slotnum]->read_cnxx(offset&0xff);
+		return m_a2bus->get_a2bus_card(slotnum)->read_cnxx(offset&0xff);
 	}
 
 	return read_floatingbus();
@@ -6422,14 +6384,14 @@ void apple2gs_state::write_slot_rom(int slotbias, int offset, u8 data)
 
 	slow_cycle();
 
-	if (m_slotdevice[slotnum] != nullptr)
+	if (m_a2bus->get_a2bus_card(slotnum) != nullptr)
 	{
-		if ((m_cnxx_slot == CNXX_UNCLAIMED) && (m_slotdevice[slotnum]->take_c800()) && !machine().side_effects_disabled())
+		if ((m_cnxx_slot == CNXX_UNCLAIMED) && (m_a2bus->get_a2bus_card(slotnum)->take_c800()) && !machine().side_effects_disabled())
 		{
 			m_cnxx_slot = slotnum;
 		}
 
-		m_slotdevice[slotnum]->write_cnxx(offset&0xff, data);
+		m_a2bus->get_a2bus_card(slotnum)->write_cnxx(offset&0xff, data);
 	}
 }
 
@@ -6498,7 +6460,7 @@ u8 apple2gs_state::c800_r(offs_t offset)
 	const int internal = (m_intcxrom) || (m_intc8rom);
 	// Sample the owner before $CFFF clears it. The Zip data hook runs after
 	// this handler. Motherboard ROM is not this flag.
-	m_zip_c8_slot = !internal && (slot > 0) && (m_slotdevice[slot] != nullptr);
+	m_zip_c8_slot = !internal && (slot > 0) && (m_a2bus->get_a2bus_card(slot) != nullptr);
 
 	if ((offset == 0x7ff) && !machine().side_effects_disabled())
 	{
@@ -6511,10 +6473,10 @@ u8 apple2gs_state::c800_r(offs_t offset)
 		return m_rom[offset + 0x3c800];
 	}
 
-	if ((slot > 0) && (m_slotdevice[slot] != nullptr))
+	if ((slot > 0) && (m_a2bus->get_a2bus_card(slot) != nullptr))
 	{
 		slow_cycle();
-		return m_slotdevice[slot]->read_c800(offset&0xfff);
+		return m_a2bus->get_a2bus_card(slot)->read_c800(offset&0xfff);
 	}
 
 	return read_floatingbus();
@@ -6522,11 +6484,11 @@ u8 apple2gs_state::c800_r(offs_t offset)
 
 void apple2gs_state::c800_w(offs_t offset, u8 data)
 {
-	m_zip_c8_slot = (m_cnxx_slot > 0) && (m_slotdevice[m_cnxx_slot] != nullptr);
+	m_zip_c8_slot = (m_cnxx_slot > 0) && (m_a2bus->get_a2bus_card(m_cnxx_slot) != nullptr);
 	if (m_zip_c8_slot)
 	{
 		slow_cycle();
-		m_slotdevice[m_cnxx_slot]->write_c800(offset&0xfff, data);
+		m_a2bus->get_a2bus_card(m_cnxx_slot)->write_c800(offset&0xfff, data);
 	}
 
 	if (offset == 0x7ff)
@@ -7548,8 +7510,13 @@ void apple2gs_state::adbmicro_p2_out(u8 data)
 		m_keyglu_host_bus = 0;
 		m_slow_keyglu_pending = 0;
 		m_as_bus_retry = false;
-		m_twgs_access_pending = m_twgs_access_suspended = m_twgs_kernel.pending = false;
+		if (m_twgs)
+			twgs_reset();
+		if (m_twgs_kernel_on)
+			twgs_kernel_reset();
 		m_maincpu->reset();
+		// A reset clears the CPU's cycle count, which the bus clock follows.
+		m_bt_resync = true;
 		if (m_twgs)
 			twgs_reset_switches();
 		if (m_accel_present)
@@ -8079,11 +8046,6 @@ INPUT_PORTS_START( apple2gs )
 	PORT_CONFSETTING(0x00, "Off (stock mono)")
 	PORT_CONFSETTING(0x01, "On (even right, odd left)")
 
-	PORT_START("doc_volume_law")
-	PORT_CONFNAME(0x01, 0x00, "DOC volume law")
-	PORT_CONFSETTING(0x00, "Linear (data sheet)")
-	PORT_CONFSETTING(0x01, "Knee fitted to one real IIgs (test)")
-
 	PORT_START("ram_start")
 	PORT_CONFNAME(0x07, 0x05, "Power-on RAM contents")
 	PORT_CONFSETTING(0x00, "All zeroes")
@@ -8322,41 +8284,45 @@ void apple2gs_state::apple2gs(machine_config &config)
 	// the borders are counted as active video here, but as HBL on hardware.
 	// these must be compensated for in any use of hpos/vpos/hblank/vblank.
 	SCREEN(config, m_screen, SCREEN_TYPE_RASTER);
-	m_screen->set_raw(A2GS_1M.value() * 16, 65 * 16, 0, BORDER_LEFT + 40 * 16 + BORDER_RIGHT, 262, 0, 231);
+	m_screen->set_raw(A2GS_1M * 16, 65 * 16, 0, BORDER_LEFT + 40 * 16 + BORDER_RIGHT, 262, 0, 231);
+	m_screen->set_refresh(bt_at(262 * BT_LINE).attoseconds()); // the exact rate, in step with the bus
 	m_screen->set_screen_update(m_video, NAME((&a2_video_device::screen_update_GS)));
 
 	PALETTE(config, "palette", FUNC(apple2gs_state::palette_init), 256);
 
 	/* sound hardware */
 	// One mono sum (speaker, headphone, video pin) and the molex demultiplexer
-	// (even DOC channels right, odd channels left). sndglu_apply_vca() mutes
-	// the path that is not selected and applies the 16-step VCA to the other.
+	// (even DOC channels right, odd channels left). sndglu_select_output() mutes the
+	// DOC on the path that is not selected.
 	SPEAKER(config, "sndmono").front_center();
 	SPEAKER(config, "sndleft").front_left();
 	SPEAKER(config, "sndright").front_right();
-	SPEAKER_SOUND(config, m_speaker);
-	m_speaker->add_route(ALL_OUTPUTS, "sndmono", 1.00);
-	m_speaker->add_route(ALL_OUTPUTS, "sndleft", 1.00);
-	m_speaker->add_route(ALL_OUTPUTS, "sndright", 1.00);
+	APPLE2GS_OUTPUT(config, m_sndout).add_route(0, "sndmono", 0.5);
+	m_sndout->set_rom3(true);
 
 	ES5503(config, m_doc, A2GS_7M);
 	// Same exact NTSC clock ratio as BT_PER_SEC / (2 * BT_CLK), with
 	// 1.06 ns resolution for the DOC pin propagation delays.
-	m_doc->set_clock_fraction(945'000'000U, 132);
+	// ROM 03 boards clock the DOC on the other edge of the 7 MHz clock.
+	m_doc->set_clock_fraction(945'000'000U, 132, 66);
+	m_doc->set_late_chip(true);
 	m_doc->set_channels(2);
-	// ROM03 sound sheet 8: SR51/SR2/SR15=15k, SC24=1.5nF, SC15=3.9nF,
-	// SC14=220pF; SR16/SR43=10k, SC17=3.9nF, SC16=560pF. Including
-	// the loading between stages, H(s)=1/((1+3.24e-5*s+5.346e-10*s^2+
-	// 4.343625e-15*s^3)*(1+1.12e-5*s+2.184e-10*s^2)). These are its
-	// poles and steady-state residues, not a fit to an audio recording.
+	m_doc->set_iigs_dac(true);
+	// Sound sheet 8, the same parts on ROM 01 and ROM 03: SR51/SR2/SR15=15k,
+	// SC24=1.5nF, SC15=3.9nF, SC14=220pF; SR16/SR43=10k, SC17=3.9nF,
+	// SC16=560pF. SC43=1.8nF on the MC3340 roll-off pin adds a pole with the
+	// 6.2k load inside that chip (data sheet, figure 2). Including the loading
+	// between stages, H(s)=1/((1+3.24e-5*s+5.346e-10*s^2+4.343625e-15*s^3)*
+	// (1+1.12e-5*s+2.184e-10*s^2)*(1+1.116e-5*s)). These are its poles and
+	// steady-state residues, not a fit to an audio recording.
 	m_doc->set_output_filter(
-		{{{-62671.010935312021, 0}, {-30202.956070805525, 52547.97163933207}, {-25641.025641025644, 62620.223433255531}}},
-		{{{0.83295036787945753, -0}, {0.85237541426630326, -1.9216565533963892}, {-0.76885059820603185, 1.0994546201934139}}}, 3);
+		{{{-62671.01093531205, 0}, {-30202.956070805518, 52547.97163933208}, {-25641.025641025644, 62620.22343325552}, {-89605.73476702509, 0}}},
+		{{{2.771037498476053, 0}, {-0.71721413827224, -2.2642593863202642}, {0.21995326108863356, 1.3248542499319709}, {-0.7765157438058342, 0}}}, 4);
 	m_doc->set_addrmap(0, &apple2gs_state::a2gs_es5503_map);
 	m_doc->irq_func().set(FUNC(apple2gs_state::doc_irq_w));
 	m_doc->adc_func().set(FUNC(apple2gs_state::doc_adc_read));
-	m_doc->add_route(0, "sndmono", 1.0);
-	m_doc->add_route(1, "sndmono", 1.0);
+	m_doc->add_route(0, m_sndout, 1.0);
+	m_doc->add_route(1, m_sndout, 1.0);
 	m_doc->add_route(0, "sndright", 1.0);
 	m_doc->add_route(1, "sndleft", 1.0);
 
@@ -8423,14 +8389,11 @@ void apple2gs_state::apple2gs(machine_config &config)
 void apple2gs_state::apple2gsr1(machine_config &config)
 {
 	apple2gs(config);
+	m_doc->set_clock_fraction(945'000'000U, 132);
+	m_doc->set_late_chip(false);
+	m_sndout->set_rom3(false);
 	m_macadb->keyboard_connected_callback().set(FUNC(apple2gs_state::adb_keyboard_connected));
 	m_macadb->standard_timing_callback().set(FUNC(apple2gs_state::j13_enabled));
-
-	// ROM01 sound sheet 8 omits ROM03 SR51/SR2/SC24. Its first follower
-	// is a single SR15(15k)/SC14(220pF) pole, followed by the same second pair.
-	m_doc->set_output_filter(
-		{{{-303030.30303030304, 0}, {-25641.025641025644, 62620.223433255531}, {0, 0}}},
-		{{{0.056621431913898006, -0}, {0.47168928404305094, -0.33014257581209661}, {0, 0}}}, 2);
 
 	// 256K on board + 1M in the expansion slot was common for ROM 01
 	m_ram->set_default_size("1280K").set_extra_options("256K,512K,768K,1M,2M,3M,4M,4224K,4352K,5M,6M,7M,8M").set_default_value(0x00);

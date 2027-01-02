@@ -40,6 +40,253 @@ rectangle output_span(rectangle area, int x, int y)
 	return area;
 }
 
+// The CRT monitors place the picture by the signal's timing. On the VGA CRT
+// the user sets the size and position controls for the best picture of each
+// mode: the picture keeps the aspect that the monitor's factory raster,
+// below, gives its scan rates, and fills the screen. Both sizes change
+// together until the unblanked signal, the active picture and its border,
+// covers the screen, and further only where the whole active picture needs
+// it. The unblanked signal is centered: border that does not fit is cropped
+// evenly, the active picture never; any rest of the window is blanked
+// signal. The AppleColor RGB has only V-HEIGHT for this (applecolor_placement).
+//
+// VGA, a multisync monitor: it keeps its raster a fixed part of the line and
+// of the frame. At 31.5 kHz the sync polarities select the IBM vertical size
+// for 350, 400 or 480 lines (IBM PS/2 Video Subsystem, Oct 1990, Fig. 103);
+// the windows are 656 of 800 dots (Fig. 108) and 362 of 449, 414 of 449 and
+// 496 of 525 lines (Figs. 104-106). It locks from the IBM 31.469 kHz and
+// 50 Hz (Fig. 6) to the fastest VESA DMT 1.10 timings the card's 78 MHz clock
+// makes: 1024 x 768 at 75 Hz (60.023 kHz) and 1024 x 768 interlaced
+// (86.96 Hz fields). The card's own VGA record $61 runs 1.0% below the IBM
+// rates, so each limit has that tolerance.
+constexpr double vga_line = 25'175'000.0 / 800, vga_tolerance = 0.01;
+constexpr double vga_window_part = 656.0 / 800.0;
+constexpr double vga_line_min = vga_line * (1 - vga_tolerance), vga_line_max = 78'750'000.0 / 1312 * (1 + vga_tolerance);
+constexpr double vga_field_min = 50.0 * (1 - vga_tolerance), vga_field_max = 44'900'000.0 / 1264 / 817 * 2 * (1 + vga_tolerance);
+// AppleColor RGB Monitor (Apple TIL01930): its sweep is set at the factory so
+// that the IIgs 640 x 200 picture fills 200 x 150 mm of the 11.5-inch
+// viewable face. The IIgs line is 65 counts of 14 cycles of the 14.318 MHz
+// clock plus 2 for the long count, and 40 counts show (Apple IIe Technical
+// Reference, video display), so the face spans that time x 292.1 / 250.
+constexpr double applecolor_face = 11.5 * 25.4 / 250.0;
+constexpr double applecolor_window_time = 40 * 14 / 14'318'180.0 * applecolor_face;
+constexpr double applecolor_window_frame = 200 * (65 * 14 + 2) / 14'318'180.0 * applecolor_face;
+// Its lock (A2M6014 schematic and service manual): H-HOLD and V-HOLD are on
+// the back panel, so the user turns them for a mode that does not lock at
+// their factory settings. No source gives the lock ranges; these are the most
+// probable from the parts.
+// Horizontal: a Sanyo LA7822 holds the line oscillator to the sync with its
+// AFC. The factory sets H-HOLD on the IIgs line. The card firmware's modes,
+// 15.58 to 16.54 kHz, are made to lock at that setting, so the AFC holds at
+// least the 844 Hz from the IIgs line to 16.54 kHz; this takes 844 Hz on each
+// side. H-HOLD must cancel the LA7822's free-running spread, 750 Hz each side
+// (Sanyo No. 1337B), so turned it moves that band 750 Hz further.
+// Vertical: a Sanyo LA7824 has a 20 Hz pull-in range (Sanyo No. 1643B). Sync
+// can only end a sweep early, so it locks up to 20 Hz above the free-running
+// rate. Apple uses Sanyo's sample circuit, V-HOLD 180k plus a 200k control.
+// This takes Sanyo's 55 Hz center at the middle of the control and the rate
+// inverse to the resistance: 40.5 to 85.6 Hz from end to end. It takes a
+// factory rate of 50 Hz: 60 Hz locks with margin, and owners sometimes turn
+// V-HOLD for 50 Hz signals.
+constexpr double iigs_line = 14'318'180.0 / (65 * 14 + 2);
+constexpr double applecolor_afc = 36'000'000.0 / 4 / 544 - iigs_line, applecolor_h_hold = 750.0;
+constexpr double applecolor_line_min = iigs_line - applecolor_afc, applecolor_line_max = iigs_line + applecolor_afc;
+constexpr double applecolor_field_min = 50.0, applecolor_field_max = applecolor_field_min + 20.0;
+constexpr double applecolor_v_hold_min = 55.0 * 280 / 380, applecolor_v_hold_max = 55.0 * 280 / 180 + 20.0;
+// Its factory setup uses the IIgs signal (A2M6014 timing chart, service
+// manual): the IIgs's active picture is centered, its middle 34.22 us after
+// the middle of HSync, where the AFC locks, and 138 lines after VSync starts.
+// Width and centering are inside the case, so every mode keeps that position.
+// The beam crosses the middle of the screen half a sweep after its retrace,
+// so the middle moves by half of any change in line or field time.
+constexpr double applecolor_middle_x = (3.911 / 2 + 6.844 + 5.867 + 39.111 / 2) * 1e-6;
+constexpr double applecolor_middle_y = 138 / iigs_line, iigs_frame_time = 262 / iigs_line;
+// V-HEIGHT on the back panel: VR403 (500 ohm over 220 ohm) picks part of the
+// yoke current's sense voltage, which R421 (1k) mixes with the full voltage
+// through R420 (1.2k) as the vertical feedback. From the middle of the
+// control, taken as the factory setting, to an end, it makes the picture 0.81
+// to 1.30 times as high. More than half way to an end is a heavy adjustment.
+constexpr double applecolor_height(double wiper)
+{
+	return (1 / 1.2 + (220 + 500 * 0.5) / 720) / (1 / 1.2 + (220 + 500 * wiper) / 720);
+}
+
+// The line and field rates in Hz that each CRT locks to, the AppleColor RGB
+// with its hold controls turned as needed. Messages show them.
+struct rate_limits
+{
+	double line_min, line_max, field_min, field_max;
+};
+constexpr rate_limits vga_limits{ vga_line_min, vga_line_max, vga_field_min, vga_field_max };
+constexpr rate_limits applecolor_limits{ applecolor_line_min - applecolor_h_hold, applecolor_line_max + applecolor_h_hold,
+	applecolor_v_hold_min, applecolor_v_hold_max };
+
+struct monitor_window
+{
+	unsigned width, height;
+	bool locked;
+	// The lock needs H-HOLD or V-HOLD turned away from its factory setting.
+	bool h_hold = false, v_hold = false;
+	// The card's composite sync has the wrong polarity for the monitor.
+	bool bad_sync = false;
+};
+
+// The signal's line, field and pixel rates, its line in pixels, its frame in
+// lines (both fields when interlaced), its unblanked and active pixels and
+// lines, fields per frame and sync polarities.
+monitor_window card_monitor(bool vga, double line_hz, double field_hz, double pixel_hz, unsigned ht, unsigned vt,
+	unsigned uw, unsigned uh, unsigned aw, unsigned ah, unsigned fields, bool h_negative, bool v_negative)
+{
+	double width, height;
+	bool locked, h_hold = false, v_hold = false, bad_sync = false;
+	if (vga)
+	{
+		double part = 496.0 / 525.0;
+		if (std::abs(line_hz / vga_line - 1.0) <= vga_tolerance && h_negative != v_negative)
+			part = (v_negative ? 362.0 : 414.0) / 449.0;
+		width = ht * vga_window_part;
+		height = vt * part;
+		locked = line_hz >= vga_limits.line_min && line_hz <= vga_limits.line_max &&
+			field_hz >= vga_limits.field_min && field_hz <= vga_limits.field_max;
+	}
+	else
+	{
+		width = applecolor_window_time * pixel_hz;
+		height = applecolor_window_frame * line_hz * fields;
+		// A firmware mode on a band edge locks despite rounding.
+		constexpr double rounding = 1e-6;
+		auto const within = [] (double value, double min, double max) {
+			return value >= min * (1 - rounding) && value <= max * (1 + rounding);
+		};
+		// U12 makes the monitor's composite sync from HSync and VSync. Only
+		// HSync negative with VSync positive, as every firmware RGB mode sets,
+		// is sure to give the negative composite sync that the monitor takes
+		// (TIL01930). Both negative or both positive give no usable sync with
+		// either equation that fits the firmware. U12's equation is not
+		// recovered: this takes XOR, which also passes HSync positive with
+		// VSync negative.
+		bad_sync = h_negative == v_negative;
+		locked = !bad_sync && within(line_hz, applecolor_limits.line_min, applecolor_limits.line_max) &&
+			within(field_hz, applecolor_limits.field_min, applecolor_limits.field_max);
+		h_hold = locked && !within(line_hz, applecolor_line_min, applecolor_line_max);
+		v_hold = locked && !within(field_hz, applecolor_field_min, applecolor_field_max);
+	}
+	double const scale = std::max({ std::min(uw / width, uh / height), aw / width, ah / height });
+	return { unsigned(width * scale + 0.5), unsigned(height * scale + 0.5), locked, h_hold, v_hold, bad_sync };
+}
+
+// Floor of half a signed difference, so both directions round the same way.
+int floor_half(int value)
+{
+	return value >= 0 ? value / 2 : -((1 - value) / 2);
+}
+
+// The unblanked part of one axis, in pixels or lines from the start of the
+// active display: blanking starts at blank_first and lasts blank_length of
+// total. start is negative when the unblanked part begins before the active
+// display, in the border of the preceding line or frame.
+struct unblanked_span
+{
+	int start, length;
+};
+
+unblanked_span unblanked(int total, int active, int blank_first, int blank_length)
+{
+	int const length = total - std::clamp(blank_length, 0, total);
+	int const end = (blank_first + blank_length) % total;
+	return { end < active ? end : end - total, length };
+}
+
+// Offset of the active display in a window that is centered on the unblanked
+// part. With no unblanked part, center the window on the active display. The
+// active display always stays in the window.
+int active_offset(int window, int active, unblanked_span span)
+{
+	int const centered = span.length <= 0 ? floor_half(window - active) : floor_half(window - span.length) - span.start;
+	return std::clamp(centered, 0, std::max(0, window - active));
+}
+
+// The AppleColor RGB's window at the factory position, in pixels and lines,
+// and the offset of the active display in it. V-HEIGHT is set as the user
+// would, within its range: the unblanked signal fills the screen height,
+// unless the active display needs more. hsync is the middle of HSync in
+// pixels and vsync the start of VSync in lines of a field, both from the start
+// of the active display; vspan is in lines of the frame.
+struct applecolor_window
+{
+	int width, height, left, top;
+	bool heavy;
+};
+
+applecolor_window applecolor_placement(double line, unsigned ht, unsigned hd, double hsync, unsigned lines,
+	unsigned active, double vsync, unsigned fields, unblanked_span vspan)
+{
+	double const pixel = line / ht;
+	// The middle of the screen, in pixels from the start of the active display
+	// and in lines of a field from its first line, nearest the active middle.
+	auto const nearest = [] (double value, double size, double period) {
+		return value - period * std::round((value - size / 2) / period);
+	};
+	double const x = nearest(hsync + (applecolor_middle_x + (line - 1 / iigs_line) / 2) / pixel, hd, ht);
+	double const y = nearest(vsync + (applecolor_middle_y + (lines * line - iigs_frame_time) / 2) / line, active, lines);
+	// Half heights in lines: the active display's need, the unblanked signal's
+	// fill and the screen's at the factory height.
+	double const need = std::max(y, active - y);
+	double const fill = vspan.length > 0 ?
+		std::min(y - double(vspan.start) / fields, double(vspan.start + vspan.length) / fields - y) : need;
+	double const screen = applecolor_window_frame / line / 2;
+	double const gain = std::clamp(screen / std::max(need, fill), applecolor_height(1), applecolor_height(0));
+	double const half = screen / gain, width = applecolor_window_time / pixel;
+	return { int(std::lround(width)), int(std::lround(2 * half * fields)), int(std::lround(width / 2 - x)),
+		int(std::lround((half - y) * fields)), gain < applecolor_height(0.75) || gain > applecolor_height(0.25) };
+}
+
+// The screen that the user runs Auto on, one field: the finest detail that
+// the mode can show, white and black columns one pixel wide with white at both
+// ends of the active display, the border in its color, and black where the
+// card blanks. Auto finds a sharp clock only on a screen with detail; on a
+// plain screen the clock it finds depends on the edges of the signal. edge is
+// the Bt481's rise and fall time, 3 ns from 10% to 90% (L481A_C Table 13), in
+// pixels.
+oti087_lcd::Picture lcd_picture(std::array<s32, 11> const &shape, int fields, rgb_t border, double edge)
+{
+	auto const [hd, vd, ht, vt, hfirst, hlength, vfirst, vlength, lit, hsync, vsync] = shape;
+	oti087_lcd::Picture picture;
+	picture.width = ht;
+	picture.lines = vt / fields;
+	picture.hsync = hsync;
+	picture.vsync = vsync;
+	picture.edge = edge;
+	picture.active_width = hd;
+	picture.active_lines = (vd + fields - 1) / fields;
+	picture.level.assign(size_t(ht) * picture.lines, 0);
+	picture.blue.assign(size_t(ht) * picture.lines, 0);
+	u8 const border_level = std::max({ border.r(), border.g(), border.b() });
+	for (int line = 0; line < picture.lines; ++line)
+	{
+		int const y = line * fields;
+		if ((y + vt - vfirst) % vt < vlength)
+			continue;
+		u8 *const level = &picture.level[size_t(line) * ht];
+		u8 *const blue = &picture.blue[size_t(line) * ht];
+		for (int x = 0; x < ht; ++x)
+		{
+			if ((x + ht - hfirst) % ht < hlength)
+				continue;
+			if (x < hd && y < vd)
+			{
+				level[x] = blue[x] = (x % 2 == 0 || x == hd - 1) ? 255 : 0;
+			}
+			else
+			{
+				level[x] = border_level;
+				blue[x] = border.b();
+			}
+		}
+	}
+	return picture;
+}
+
 // Oak STD8_HC.DRV SetCursor (ordinal 102, segment 1:4BE3):
 // plane A is the Windows AND mask, plane B is XOR. This primary driver
 // evidence supersedes the conflicting secondary OAK.TXT code table.
@@ -92,8 +339,9 @@ static INPUT_PORTS_START(oti087)
 	PORT_START("VGA_SENSE")
 	PORT_BIT(0xff, IP_ACTIVE_LOW, IPT_UNUSED)
 	PORT_START("MONITOR")
-	PORT_CONFNAME(1, 1, "Second Sight monitor")
-	PORT_CONFSETTING(1, "VGA")
+	PORT_CONFNAME(3, 0, "Second Sight monitor")
+	PORT_CONFSETTING(1, "VGA CRT")
+	PORT_CONFSETTING(3, "VGA LCD")
 	PORT_CONFSETTING(0, "AppleColor RGB")
 INPUT_PORTS_END
 
@@ -123,6 +371,13 @@ void oak_oti087_vga_device::device_start()
 	save_item(NAME(m_display_origin));
 	save_item(NAME(m_crtc_origin));
 	save_item(NAME(m_origin_phase));
+	save_item(NAME(m_out_of_range));
+	save_item(NAME(m_lock_candidate));
+	save_item(NAME(m_lock_since));
+	save_item(NAME(m_lock_rates));
+	save_item(NAME(m_hold_rates));
+	save_item(NAME(m_hold_since));
+	save_item(NAME(m_hold_shown));
 	save_item(NAME(m_system_data));
 	save_item(NAME(m_latch));
 	save_item(NAME(m_latch_diagnostics));
@@ -137,6 +392,7 @@ void oak_oti087_vga_device::device_start()
 	save_item(NAME(m_memory_active));
 	save_item(NAME(m_memory_epoch));
 	save_item(NAME(m_memory_next_line));
+	save_item(NAME(m_memory_y));
 	save_item(NAME(m_memory_raster));
 	save_item(NAME(m_memory.busy));
 	save_item(NAME(m_memory.line));
@@ -203,11 +459,19 @@ void oak_oti087_vga_device::device_reset()
 	m_pan_timer->adjust(attotime::never);
 	m_character_map[0] = m_character_map[1] = 0;
 	m_iochrdy_cb(1);
+	m_old_bytes.clear();
+	m_held_pixel = -1;
+	m_near_until = m_drawn_time = attotime::zero;
+	m_fields_drawn = 0;
 	eeprom_update();
 }
 
 void oak_oti087_vga_device::postload()
 {
+	m_old_bytes.clear();
+	m_held_pixel = -1;
+	m_near_until = m_drawn_time = attotime::zero;
+	m_fields_drawn = 0;
 	m_scan_test_cb(scan_test());
 	m_iochrdy_cb(iochrdy_r());
 	m_vsync_cb(vga.crtc.irq_latch && !vga.crtc.irq_disable);
@@ -220,6 +484,13 @@ bool oak_oti087_vga_device::enabled() const
 	return BIT(m_enable, 0) && BIT(m_setup, 3) && !BIT(m_setup, 4);
 }
 
+// Where the blanking starts in a line, in output pixels.
+int oak_oti087_vga_device::blank_position() const
+{
+	unsigned const dots = BIT(vga.sequencer.data[1], 0) ? 8 : 9;
+	return (vga.crtc.horz_blank_start * dots * horizontal_multiplier() / pixel_divisor()) % m_screen->width();
+}
+
 void oak_oti087_vga_device::memory_line(attotime now)
 {
 	if (now < m_memory_next_line) return;
@@ -227,9 +498,7 @@ void oak_oti087_vga_device::memory_line(attotime now)
 	// The background has no timers: reconstruct the current line when a
 	// CPU request first needs it. Refresh position and FIFO prefetch at
 	// HBLANK start are conventions (05-z180, IOCHRDY), not recovered logic.
-	int const width = m_screen->width(), height = m_screen->height();
-	unsigned const dots = BIT(vga.sequencer.data[1], 0) ? 8 : 9;
-	unsigned const hblank = (vga.crtc.horz_blank_start * dots * horizontal_multiplier() / pixel_divisor()) % width;
+	int const height = m_screen->height(), hblank = blank_position();
 	unsigned y = (crtc_vpos() + (crtc_hpos() >= hblank)) % height;
 	m_memory_next_line = machine().time() + time_until_crtc_pos(y, hblank);
 	if (m_memory_next_line <= now)
@@ -237,6 +506,7 @@ void oak_oti087_vga_device::memory_line(attotime now)
 		m_memory_next_line += m_screen->scan_period();
 		y = (y + 1) % height;
 	}
+	m_memory_y = y;
 	attotime const line_start = m_memory_next_line - m_screen->scan_period();
 	attotime const active = line_start + m_screen->scan_period() - m_screen->pixel_period() * hblank;
 	s64 const edge = timing::edge(line_start - m_memory_epoch) + 1;
@@ -331,6 +601,72 @@ TIMER_CALLBACK_MEMBER(oak_oti087_vga_device::display_latch_tick)
 	m_character_map[1] = vga.sequencer.char_sel.A;
 	m_character_map_timer->adjust(attotime::never);
 	m_row_history_frame = ~u64(0);
+	// A monitor locks to timing that holds for a whole frame. The states that
+	// pass while a mode is programmed never reach the screen.
+	if (m_lock_candidate == m_out_of_range && machine().time() - m_lock_since >= m_screen->frame_period())
+	{
+		m_out_of_range = !m_lock_candidate;
+		char const *const name = m_lock_rates[2] == 2 ? "VGA LCD" : m_lock_rates[2] ? "VGA CRT" : "AppleColor RGB";
+		if (m_out_of_range)
+		{
+			double const line_hz = m_lock_rates[0], field_hz = m_lock_rates[1];
+			if (!m_lock_rates[3])
+				m_monitor_message = util::string_format("Second Sight %s: %s", name,
+					m_lock_rates[2] == 2 ? "no signal" : "no sync, the card sends no sync pulses");
+			else if (m_lock_rates[4])
+				m_monitor_message = util::string_format("Second Sight %s: no sync, %s", name,
+					BIT(vga.miscellaneous_output, 6) ? "VSync must be positive" : "HSync must be negative");
+			else if (m_lock_rates[2] == 2)
+				m_monitor_message = util::string_format("Second Sight %s: out of range (%.2f kHz, %.2f Hz)", name,
+					line_hz / 1000.0, field_hz);
+			else
+			{
+				// Name the rate the monitor cannot follow, with the range it takes.
+				rate_limits const &limits = m_lock_rates[2] ? vga_limits : applecolor_limits;
+				bool const line_out = line_hz < limits.line_min || line_hz > limits.line_max;
+				bool const field_out = field_hz < limits.field_min || field_hz > limits.field_max;
+				std::string rates;
+				if (line_out || !field_out)
+					rates = util::string_format("lines %.2f kHz (%.2f-%.2f)", line_hz / 1000.0, limits.line_min / 1000.0,
+						limits.line_max / 1000.0);
+				if (field_out || !line_out)
+					rates += util::string_format("%sfields %.1f Hz (%.1f-%.1f)", rates.empty() ? "" : ", ", field_hz,
+						limits.field_min, limits.field_max);
+				m_monitor_message = util::string_format("Second Sight %s: out of range, %s", name, rates);
+			}
+			popmessage("%s", m_monitor_message);
+			m_message_time = machine().time();
+		}
+	}
+	// A pop-up message clears after a few seconds; repeat the monitor's
+	// message for as long as it shows no picture.
+	if (m_out_of_range && machine().time() - m_message_time >= attotime::from_seconds(1))
+	{
+		popmessage("%s", m_monitor_message);
+		m_message_time = machine().time();
+	}
+	if (m_hold_rates[0] && !m_hold_shown && !m_out_of_range && machine().time() - m_hold_since >= m_screen->frame_period())
+	{
+		m_hold_shown = true;
+		std::string controls;
+		for (auto const &[index, name] : { std::pair{ 2, "H-HOLD" }, { 3, "V-HOLD" }, { 4, "V-HEIGHT" } })
+			if (m_hold_rates[index])
+				controls += (controls.empty() ? "" : ", ") + std::string(name);
+		popmessage("Second Sight AppleColor RGB: this mode needs %s adjusted (%.2f kHz, %.2f Hz)",
+			controls, m_hold_rates[0] / 1000.0, m_hold_rates[1]);
+	}
+	// The LCD's Auto follows the picture's shape, which also changes with the
+	// border color.
+	if (vga_lcd() != m_lcd_attached)
+		recompute_params();
+	else if (m_lcd_attached)
+	{
+		oti087_lcd::Timing timing;
+		int hsync = 0, vsync = 0;
+		lcd_measure(timing, hsync, vsync);
+		if (lcd_shape(hsync, vsync) != m_lcd_shape)
+			recompute_params();
+	}
 	schedule_display_latch(1);
 }
 
@@ -347,6 +683,15 @@ TIMER_CALLBACK_MEMBER(oak_oti087_vga_device::pan_tick)
 	vga.attribute.pel_shift = vga.attribute.pel_shift_latch;
 }
 
+// CRTC line that the beam is in. crtc_vpos() rounds to the nearest pixel, so in
+// the last half pixel of a line it already gives the next one. Then a timer for
+// the start of that line would move to the line after it.
+int oak_oti087_vga_device::started_line() const
+{
+	int const line = crtc_vpos();
+	return time_until_crtc_pos(line) < m_screen->scan_period() ? (line + m_screen->height() - 1) % m_screen->height() : line;
+}
+
 void oak_oti087_vga_device::schedule_pan()
 {
 	// IBM 2-67 latches only the start address; 2-95 gives the pan no latch,
@@ -354,13 +699,14 @@ void oak_oti087_vga_device::schedule_pan()
 	// the beam keeps its pan. Outside active display no line shows it.
 	unsigned const vd = vertical_divisor();
 	unsigned const field_total = (vga.crtc.vert_total + 2) * vd;
-	if ((crtc_vpos() % field_total) / vd > vga.crtc.vert_disp_end)
+	int const line = started_line();
+	if ((line % field_total) / vd > vga.crtc.vert_disp_end)
 	{
 		m_pan_timer->adjust(attotime::never);
 		vga.attribute.pel_shift = vga.attribute.pel_shift_latch;
 		return;
 	}
-	m_pan_timer->adjust(time_until_crtc_pos((crtc_vpos() + 1) % m_screen->height()));
+	m_pan_timer->adjust(time_until_crtc_pos((line + 1) % m_screen->height()));
 }
 
 void oak_oti087_vga_device::schedule_character_map()
@@ -369,8 +715,7 @@ void oak_oti087_vga_device::schedule_character_map()
 	// line. Only writes arm this timer; the ordinary renderer needs no test.
 	unsigned const vd = vertical_divisor();
 	unsigned const field_total = (vga.crtc.vert_total + 2) * vd;
-	unsigned const field = crtc_vpos() / field_total;
-	unsigned const line = (crtc_vpos() % field_total) / vd;
+	unsigned const beam = started_line(), field = beam / field_total, line = (beam % field_total) / vd;
 	if ((vga.sequencer.data[0] & 3) != 3 || BIT(vga.sequencer.data[1], 5) || vga.gc.alpha_dis || line > vga.crtc.vert_disp_end)
 	{
 		m_character_map_timer->adjust(attotime::never);
@@ -379,7 +724,7 @@ void oak_oti087_vga_device::schedule_character_map()
 		return;
 	}
 	unsigned const interlace = BIT(m_ext[0x14], 7) ? 2 : 1;
-	unsigned const physical = crtc_vpos() % field_total;
+	unsigned const physical = beam % field_total;
 	row_state const row = display_row(physical * interlace + field);
 	unsigned remaining = ((((vga.crtc.maximum_scan_line - 1 - row.scan) & 31) + 1) *
 		(vga.crtc.scan_doubling + 1)) - (vga.crtc.scan_doubling && row.repeat ? 1 : 0);
@@ -423,12 +768,158 @@ void oak_oti087_vga_device::schedule_display_latch(unsigned timers)
 		m_display_end_timer->adjust(irq);
 }
 
+// Colors and other registers apply to the pixel that goes into the Bt481. With
+// the delays of connector_hsync(), that is two characters in graphics, and
+// three in text, less IBM's three dots in the DAC, after its CRTC count. The
+// Bt481 looks up the color some clocks later, but it also stores a new color
+// only some clocks after the write (L481A_C pp. 8, 35). These two times are
+// nearly equal.
+int oak_oti087_vga_device::output_delay() const
+{
+	unsigned const dots = BIT(vga.sequencer.data[1], 0) ? 8 : 9;
+	return ((vga.gc.alpha_dis ? 2 : 3) * dots - 3) * horizontal_multiplier() / pixel_divisor();
+}
+
+// Draw the pixels that have gone into the Bt481.
+void oak_oti087_vga_device::draw_to_beam()
+{
+	if (!m_ready_timer || !vga.crtc.horz_total || !vga.crtc.vert_disp_end)
+		return;
+	attotime const now = machine().time();
+	int const width = m_screen->width(), total = width * m_screen->height();
+	int const beam = m_screen->vpos() * width + m_screen->hpos(), position = beam - output_delay();
+	// A frame of the screen starts with its vertical blanking.
+	int const pixels = (beam - m_screen->visible_area().height() * width + total) % total;
+	if (!m_old_bytes.empty() && now - m_old_bytes.back().time > m_screen->frame_period() * pixels / total)
+		m_old_bytes.clear();
+	if (get_interlace_mode())
+		draw_fields(pixels, pixels - output_delay());
+	else if (position > 0)
+		m_screen->update_partial(position / width, position % width);
+	m_drawn_time = now;
+}
+
+// Call this before each register write that changes the picture.
 void oak_oti087_vga_device::flush_display()
 {
-	// Include partial scanlines and blanked spans before a screen-on write.
-	// screen_device rejects repeated updates at an unchanged beam position.
-	if (m_ready_timer && enabled() && vga.crtc.horz_total && vga.crtc.vert_disp_end)
-		m_screen->update_now();
+	draw_to_beam();
+	m_near_until = attotime::zero;
+}
+
+oak_oti087_vga_device::vram_range oak_oti087_vga_device::shown_rows(unsigned first, unsigned last) const
+{
+	vram_range const all{0, u32(vga.svga_intf.vram_size)};
+	row_state const top = display_row(first), bottom = display_row(last);
+	// Between the two rows, the addresses must only go up. A cursor has its own
+	// address, and a scan test shows no VRAM.
+	if (m_row_history_frame == m_screen->frame_number() || top.split != bottom.split || top.address > bottom.address ||
+		BIT(m_ext[0x4c], 0) || scan_test())
+		return all;
+	u32 low = top.address + vga.crtc.byte_panning, high = bottom.address + vga.crtc.byte_panning;
+	if (packed())
+		return {low * 8, (high - low) * 8 + (m_active_display[2] + 7) * m_ramdac->bytes_per_pixel()};
+	high += (vga.crtc.horz_disp_end + 2) / (vga.crtc.div4 ? 4 : vga.crtc.div2 ? 2 : 1);
+	// display_address() can move the high bits of the count, or bits of the row
+	// in the character, to other places. Then the order stays only if these bits
+	// are the same in the whole range.
+	bool const byte_mode = vga.crtc.word_mode && !vga.crtc.dw;
+	if (!vga.crtc.map13 || !vga.crtc.map14 || m_plane_address_mask != ~u32(0) || (!byte_mode && (low ^ high) >> 12))
+		return all;
+	low = display_address(low, 0) * 4;
+	return {low, (display_address(high, 0) + 4) * 4 - low};
+}
+
+// First line of the field that can have pixels that are not drawn yet.
+unsigned oak_oti087_vga_device::first_undrawn_line(unsigned line) const
+{
+	attotime const since = machine().time() - m_drawn_time;
+	if (since >= m_screen->frame_period())
+		return 0;
+	unsigned const lines = since.as_attoseconds() / m_screen->scan_period().as_attoseconds() + 1;
+	return line - std::min(line, lines);
+}
+
+// Most VRAM writes are far from the beam, or go to another page. This finds the
+// addresses where a write needs more than a comparison, and until when.
+void oak_oti087_vga_device::follow_beam()
+{
+	m_near = {};
+	m_near_font = false;
+	m_near_until = attotime::never;
+	if (!vga.crtc.horz_total || !vga.crtc.vert_disp_end || !enabled() || (vga.sequencer.data[0] & 3) != 3 ||
+		BIT(vga.sequencer.data[1], 5) || !BIT(vga.attribute.index, 5))
+		return;
+	unsigned const interlace = get_interlace_mode() ? 2 : 1;
+	unsigned const lines = (vga.crtc.vert_total + 2) * vertical_divisor();
+	unsigned const shown = (vga.crtc.vert_disp_end + 1) * vertical_divisor();
+	unsigned field = crtc_vpos() / lines, line = crtc_vpos() % lines;
+	int const blank = blank_position();
+	attotime const now = machine().time();
+	if (line == lines - 1 && crtc_hpos() >= blank)
+	{
+		// Here the FIFO already reads for the first line.
+		field = (field + 1) % interlace;
+		line = 0;
+	}
+	if (line >= shown)
+	{
+		// After its last line, a program can change the shown page at once.
+		draw_to_beam();
+		m_near_until = now + time_until_crtc_pos(field * lines + lines - 1, blank);
+		return;
+	}
+	// Then only rows of this field are not drawn yet.
+	if (interlace == 2 && now - m_drawn_time > m_screen->scan_period() * line)
+		draw_to_beam();
+	unsigned const last = std::min(line + 8, shown - 1);
+	m_near = shown_rows(first_undrawn_line(line) * interlace + field, last * interlace + field);
+	m_near_font = !packed() && !vga.gc.alpha_dis;
+	// In the blanking of line last, the FIFO starts to read for the next one.
+	m_near_until = now + (last == shown - 1 ? time_until_crtc_pos(last + 1 + field * lines) : time_until_crtc_pos(last + field * lines, blank));
+}
+
+// Call this before a byte of the VRAM changes. old is its value until then.
+void oak_oti087_vga_device::before_vram_change(u32 address, u8 old)
+{
+	attotime const now = machine().time();
+	if (now >= m_near_until)
+		follow_beam();
+	bool const font = m_near_font && (address & 3) == 2;
+	if (!m_near.contains(address) && !font)
+		return;
+	// memory_wait() has just timed this access. An access without a CPU has no
+	// timing.
+	if (!m_memory_active)
+	{
+		memory_line(now);
+		m_memory.advance(oti087_memory_timing::edge(now - m_memory_epoch));
+	}
+	unsigned const interlace = get_interlace_mode() ? 2 : 1;
+	unsigned const lines = (vga.crtc.vert_total + 2) * vertical_divisor();
+	unsigned const shown = (vga.crtc.vert_disp_end + 1) * vertical_divisor();
+	unsigned const field = m_memory_y / lines, line = m_memory_y % lines, row = std::min(line, shown - 1) * interlace + field;
+	if (!font && !shown_rows(first_undrawn_line(line) * interlace + field, row).contains(address))
+		return;
+	// Pixels of the line that the display FIFO had read before this write came to
+	// the DRAM. In text, a character's font word comes after its first word.
+	int read;
+	if (packed())
+		read = m_memory.served * 4 / m_ramdac->bytes_per_pixel();
+	else
+	{
+		unsigned const dots = BIT(vga.sequencer.data[1], 0) ? 8 : 9;
+		unsigned const characters = vga.gc.alpha_dis ? m_memory.served : (m_memory.served + ((address & 3) != 2)) / 2;
+		read = characters * dots * horizontal_multiplier() / pixel_divisor();
+	}
+	int const width = m_screen->width(), total = width * m_screen->height();
+	int const pan = pan_dots(display_row(row)) / (paired_pixels() ? 2 : 1);
+	int const x = std::clamp(read + int(display_skew()) - pan, 0, width - 1);
+	draw_to_beam();
+	int const start = m_crtc_origin + m_screen->visible_area().height() * width;
+	int const position = (m_memory_y * width + x - start + 2 * total) % total;
+	auto const next = std::upper_bound(m_old_bytes.begin(), m_old_bytes.end(), position,
+		[] (int value, old_byte const &old) { return value < old.position; });
+	m_old_bytes.insert(next, {now, position, address, old});
 }
 
 u64 oak_oti087_vga_device::pack_row(row_state const &row)
@@ -499,7 +990,10 @@ int oak_oti087_vga_device::begin_row_change()
 		return -1;
 	unsigned const vd = vertical_divisor(), interlace = BIT(m_ext[0x14], 7) ? 2 : 1;
 	unsigned const total = (vga.crtc.vert_total + 2) * vd;
-	unsigned const line = crtc_vpos() % total, field = crtc_vpos() / total;
+	// A row's address must be known when the display FIFO starts to read the
+	// row, in the blanking before it.
+	unsigned const position = (crtc_vpos() + (crtc_hpos() >= blank_position())) % (total * interlace);
+	unsigned const line = position % total, field = position / total;
 	unsigned const beam = line * interlace + field;
 	if (line >= (vga.crtc.vert_disp_end + 1) * vd || beam >= m_row_history.size())
 		return -1;
@@ -525,6 +1019,10 @@ void oak_oti087_vga_device::end_row_change(int beam)
 		advance_row(row, y / interlace, field);
 		m_row_history[y + interlace] = pack_row(row);
 	}
+	// All rows of the odd field change, because it comes after the even one.
+	if (interlace == 2 && !field)
+		for (unsigned y = 1; y < m_row_history.size(); y += 2)
+			m_row_history[y] = pack_row(untracked_row(y));
 	if (m_character_map_timer->enabled())
 		schedule_character_map();
 }
@@ -591,10 +1089,13 @@ bool oak_oti087_vga_device::vertical_retrace()
 	// OTI p40: odd-field vertical retrace starts at the character
 	// position in index15, rather than invariably half a scan line.
 	int const phase = odd ? (m_ext[0x15] & 0x7f) * char_width / pixel_divisor() : 0;
-	int const length = (vga.crtc.vert_retrace_end - vga.crtc.vert_retrace_start) & 15;
+	int const lines = vga.crtc.vert_total + 2;
+	if (int(vga.crtc.vert_retrace_start) >= lines)
+		return false;
+	int const length = retrace_length(vga.crtc.vert_retrace_start, vga.crtc.vert_retrace_end & 15, 15, lines);
 	int const position = field_y * ht + crtc_hpos();
 	int const sync_start = vga.crtc.vert_retrace_start * vertical_divisor() * ht + phase;
-	return (position - sync_start + vt * ht * 2) % (vt * ht) < (length ? length : 16) * vertical_divisor() * ht;
+	return !length || (position - sync_start + vt * ht * 2) % (vt * ht) < length * int(vertical_divisor()) * ht;
 }
 
 int oak_oti087_vga_device::vsync_r()
@@ -625,8 +1126,8 @@ int oak_oti087_vga_device::hsync_r()
 	int const total = vga.crtc.horz_total + 5;
 	int const character = crtc_hpos() * pixel_divisor() / (dots * horizontal_multiplier());
 	int const start = (vga.crtc.horz_retrace_start + vga.crtc.horz_retrace_skew) % total;
-	int const width = (vga.crtc.horz_retrace_end - vga.crtc.horz_retrace_start) & 31;
-	bool const active = (character - start + total) % total < (width ? width : 32);
+	int const width = retrace_length(vga.crtc.horz_retrace_start, vga.crtc.horz_retrace_end & 31, 31, total);
+	bool const active = vga.crtc.horz_retrace_start < total && (!width || (character - start + total) % total < width);
 	return (vga.crtc.sync_en && active) ^ BIT(vga.miscellaneous_output, 6);
 }
 
@@ -693,16 +1194,26 @@ u8 oak_oti087_vga_device::io_r(offs_t port, bool *driven)
 			unsigned const dots = BIT(vga.sequencer.data[1], 0) ? 8 : 9;
 			unsigned const char_width = dots * horizontal_multiplier();
 			int const hchar = crtc_hpos() * pixel_divisor() / char_width;
+			// Status follows the horizontal register count (IBM VGA/XGA TRM
+			// p. 2-57); only the output blanking comes one character later.
 			int const hb_len = (vga.crtc.horz_blank_end - vga.crtc.horz_blank_start) & 63;
 			int const vb_len = vertical_blank_length();
 			bool const hb =
 				(hchar - vga.crtc.horz_blank_start + vga.crtc.horz_total + 5) % (vga.crtc.horz_total + 5) < (hb_len ? hb_len : 64);
-			bool const vb = (field_y - vga.crtc.vert_blank_start + vt * 2) % vt < vb_len;
+			bool const vb = (field_y - int(vertical_blank_first()) + vt * 2) % vt < vb_len;
 			bool const active = hchar >= vga.crtc.disp_enable_skew &&
 				hchar <= vga.crtc.horz_disp_end + vga.crtc.disp_enable_skew && field_y <= vga.crtc.vert_disp_end;
 			// IBM 2-74: CRTC $17 bit 7 = 0 forces the retrace signals inactive,
 			// so bit 3 stays 0. Display enable (bit 0) does not depend on it.
-			return (hb || vb || !active ? 1 : 0) | (vga.crtc.sync_en && vertical_retrace() ? 8 : 0);
+			u8 const status = (hb || vb || !active ? 1 : 0) | (vga.crtc.sync_en && vertical_retrace() ? 8 : 0);
+			// Bits 5 and 4 show two of the pixel's eight bits, which attribute
+			// register $12 selects (OTI-64107 specification, Input Status
+			// Register 1, "Diagnostic Usage"; the OTI-087 databook has only the
+			// names of the IBM registers).
+			static constexpr u8 pairs[4][2] = {{0, 2}, {4, 5}, {1, 3}, {6, 7}};
+			auto const &select = pairs[(vga.attribute.data[0x12] >> 4) & 3];
+			u8 const pixel = output_pixel();
+			return status | BIT(pixel, select[0]) << 4 | BIT(pixel, select[1]) << 5;
 		}
 		}
 	}
@@ -715,11 +1226,13 @@ void oak_oti087_vga_device::io_w(offs_t port, u8 data)
 	// OTI pp29-30: only setup state exposes 0102; 46e8 is write-only.
 	if (port == 0x46e8)
 	{
+		flush_display();
 		m_setup = data & 0x18;
 		return;
 	}
 	if (port == 0x102)
 	{
+		flush_display();
 		if (BIT(m_setup, 4))
 			m_enable = data & 1;
 		return;
@@ -1119,11 +1632,137 @@ unsigned oak_oti087_vga_device::pixel_divisor() const
 	return dac * (BIT(vga.attribute.data[0x10], 6) ? 2 : 1);
 }
 
+// Blanking at the output. The vertical start register holds the line where
+// blanking begins, minus 1 (IBM VGA/XGA TRM p. 2-73); blanking ends with the
+// line whose low eight bits equal the end register. Horizontal output
+// blanking also comes one character after its register counts. IBM's
+// 640 x 480 timing with these registers has 8 border dots and 8 border lines
+// at each side, and 18 characters and 29 lines of blanking (IBM PS/2 Video
+// Subsystem, Oct 1990, Figs. 106, 108 and 109).
+unsigned oak_oti087_vga_device::horizontal_blank_first() const
+{
+	return vga.crtc.horz_blank_start + 1;
+}
+
+unsigned oak_oti087_vga_device::horizontal_blank_length() const
+{
+	unsigned const n = (vga.crtc.horz_blank_end - vga.crtc.horz_blank_start) & 63;
+	return n ? n : 64;
+}
+
+unsigned oak_oti087_vga_device::vertical_blank_first() const
+{
+	return vga.crtc.vert_blank_start + 1;
+}
+
 unsigned oak_oti087_vga_device::vertical_blank_length() const
 {
-	// IBM VGA/XGA TRM 2-73: End = Start + Width - 1 (eight low bits).
-	// Unlike horizontal blanking (2-59/60), the last encoded line counts.
-	return ((vga.crtc.vert_blank_end - vga.crtc.vert_blank_start) & 255) + 1;
+	unsigned const n = (vga.crtc.vert_blank_end - vga.crtc.vert_blank_start) & 255;
+	return n ? n : 256;
+}
+
+// On the AppleColor RGB, a mode with the IIgs screen's shape mirrors the IIgs
+// screen: text of 24 rows, or graphics of 192 or 200 lines. The user sets the
+// monitor to the frame GSSquared shows around the IIgs screen: the 19 lines
+// above the picture and 240 lines in all, the lines with border in the IIgs RGB
+// signal (Apple A2M6014 RGB Monitor timing chart), and 3/40 of the width at each
+// side. The whole frame is border color, also where the card's signal blanks.
+bool oak_oti087_vga_device::iigs_frame()
+{
+	if (((m_monitor_override < 0 ? m_monitor->read() : m_monitor_override) & 1) || BIT(m_ext[0x14], 7))
+		return false;
+	unsigned const lines = (vga.crtc.vert_disp_end + 1) * vertical_divisor();
+	if (vga.gc.alpha_dis)
+		return lines == 192 || lines == 200;
+	return lines == 24 * vga.crtc.maximum_scan_line;
+}
+
+// The LCD monitor uses the VGA cable; the card senses no difference.
+bool oak_oti087_vga_device::vga_lcd() const
+{
+	return ((m_monitor_override < 0 ? m_monitor->read() : m_monitor_override) & 1) && BIT(m_monitor->read(), 1);
+}
+
+// The HSYNC leading edge at the card's VGA connector, in pixels from the
+// start of the active display there; U12 makes the RGB connector's composite
+// sync from the same HSYNC. HSYNC and VSYNC go from the Oak to the VGA
+// connector through 22 ohm resistors only; the pixels and blanking go through
+// the Bt481, which the Oak's PCLK clocks. PCLK passes VCLK through on this
+// board's Type 0 color-chip interface (OTI-087 data book p. 37).
+// IBM's VGA, with the registers that IBM programs, starts HSync one border
+// and one front porch after the active display (VGA/XGA TRM pp. 4-4, 4-5,
+// timing set 1): its video leaves 2 characters after the CRTC count in
+// graphics and 3 in text, which also reads the character generator. 3 dot
+// clocks of that are IBM's DAC (TRM Fig. 2-97, T8). No source gives the
+// Oak's own delay; this takes IBM's, because the Oak BIOS and the card's
+// firmware program IBM's horizontal values unchanged. The Bt481 takes
+// pipeline_clocks().
+int oak_oti087_vga_device::connector_hsync()
+{
+	auto const &crtc = vga.crtc;
+	int const characters = crtc.horz_total + 5;
+	int const delay = vga.gc.alpha_dis ? 2 : 3;
+	int const start = ((crtc.horz_retrace_start + crtc.horz_retrace_skew - delay) % characters + characters) % characters;
+	unsigned const dots = BIT(vga.sequencer.data[1], 0) ? 8 : 9;
+	int const unit = dots * horizontal_multiplier(), div = pixel_divisor();
+	int const pixels = characters * unit / div;
+	// The Bt481 runs on the Oak's clock input, which U12 halves on the RGB path.
+	int const vclks = div * (BIT(vga.sequencer.data[1], 3) ? 2 : 1);
+	int const dac = int(std::lround(double(int(m_ramdac->pipeline_clocks()) - 3) / vclks));
+	return ((start * unit / div - dac) % pixels + pixels) % pixels;
+}
+
+// The card's VGA output as the LCD monitor's controller measures it, and the
+// leading edges of HSync and VSync in pixels and lines of a field from the
+// start of the active display. False when there is no sync to measure.
+// Whether the card sends both sync pulses: a pulse that never starts or never
+// ends gives no sync edge.
+bool oak_oti087_vga_device::sync_present()
+{
+	auto const &crtc = vga.crtc;
+	if (!crtc.sync_en || !crtc.horz_total || !crtc.horz_disp_end || !crtc.vert_disp_end)
+		return false;
+	int const characters = crtc.horz_total + 5, line_total = crtc.vert_total + 2;
+	return crtc.horz_retrace_start < characters && crtc.vert_retrace_start < line_total &&
+		retrace_length(crtc.horz_retrace_start, crtc.horz_retrace_end & 31, 31, characters) &&
+		retrace_length(crtc.vert_retrace_start, crtc.vert_retrace_end & 15, 15, line_total);
+}
+
+bool oak_oti087_vga_device::lcd_measure(oti087_lcd::Timing &timing, int &hsync, int &vsync)
+{
+	auto const &crtc = vga.crtc;
+	if (!sync_present())
+		return false;
+	int const characters = crtc.horz_total + 5, line_total = crtc.vert_total + 2;
+	int const hwidth = retrace_length(crtc.horz_retrace_start, crtc.horz_retrace_end & 31, 31, characters);
+	int const vwidth = retrace_length(crtc.vert_retrace_start, crtc.vert_retrace_end & 15, 15, line_total);
+	unsigned const dots = BIT(vga.sequencer.data[1], 0) ? 8 : 9;
+	unsigned const unit = dots * horizontal_multiplier(), div = pixel_divisor();
+	u32 const dotclock = vclk_hz() / (BIT(vga.sequencer.data[1], 3) ? 2 : 1) / (m_output_divider ? 2 : 1);
+	hsync = connector_hsync();
+	vsync = crtc.vert_retrace_start * vertical_divisor();
+	// VSYNC is the retrace XOR Miscellaneous Output bit 7 XOR the Oak ext03
+	// bit 5 toggle (vsync_r); HSYNC is the retrace XOR bit 6.
+	bool const v_negative = BIT(vga.miscellaneous_output, 7) ^ BIT(m_ext[3], 5);
+	return oti087_lcd::measure(double(dotclock) / (double(characters * unit / div) * div), line_total * vertical_divisor(),
+		double(hwidth * unit) / dotclock, vwidth * vertical_divisor(), !BIT(vga.miscellaneous_output, 6), !v_negative,
+		get_interlace_mode(), timing);
+}
+
+// What sets the LCD picture's shape: the active display, the totals, the
+// blanking, the border's brightness over the auto function's noise margin
+// and the sync leading edges.
+std::array<s32, 11> oak_oti087_vga_device::lcd_shape(int hsync, int vsync)
+{
+	unsigned const dots = BIT(vga.sequencer.data[1], 0) ? 8 : 9;
+	unsigned const unit = dots * horizontal_multiplier(), div = pixel_divisor();
+	unsigned const rows = (get_interlace_mode() ? 2 : 1) * vertical_divisor();
+	s32 const ht = (vga.crtc.horz_total + 5) * unit / div, vt = (vga.crtc.vert_total + 2) * rows;
+	rgb_t const border = m_ramdac->pixel_select(vga.attribute.data[0x11]);
+	return { s32((vga.crtc.horz_disp_end + 1) * unit / div), s32((vga.crtc.vert_disp_end + 1) * rows), ht, vt,
+		s32(horizontal_blank_first() * unit / div % ht), std::min(ht, s32(horizontal_blank_length() * unit / div)),
+		s32(vertical_blank_first() * rows % vt), std::min(vt, s32(vertical_blank_length() * rows)),
+		border.r() > 0x40 || border.g() > 0x40 || border.b() > 0x40, hsync, vsync };
 }
 
 void oak_oti087_vga_device::recompute_params()
@@ -1133,6 +1772,7 @@ void oak_oti087_vga_device::recompute_params()
 	// clear, retaining the independent Oak segment bits above A15 (p42).
 	// IBM does not specify the disabled address pins' electrical values.
 	m_plane_address_mask = BIT(vga.sequencer.data[4], 1) ? ~u32(0) : ~u32(0xc000);
+	m_near_until = attotime::zero;
 	// Overflow bits must survive subsequent standard VGA CRTC writes (p39).
 	vga.crtc.vert_total = (vga.crtc.vert_total & 0x3ff) | (BIT(m_ext[0x14], 0) << 10);
 	vga.crtc.vert_blank_start = (vga.crtc.vert_blank_start & 0x3ff) | (BIT(m_ext[0x14], 1) << 10);
@@ -1152,35 +1792,137 @@ void oak_oti087_vga_device::recompute_params()
 	u32 const dotclock = vclk_hz() / (BIT(vga.sequencer.data[1], 3) ? 2 : 1) / (m_output_divider ? 2 : 1);
 	// Type 0 straps pass PCLK; do not apply a second Oak DAC clock divider.
 	attotime const frame = attotime::from_ticks(u64(ht) * vt * div, dotclock);
-	// IBM 2-59/60 and 2-73: blanking end is a low-bit comparator,
-	// not an absolute full-width count. The monitor shows the interval from
-	// blanking end to the next blanking start, including overscan. Keep the
-	// pixel/line counters and U12 AppleColor timing GAL divider unchanged.
-	unsigned const hlength = (vga.crtc.horz_blank_end - vga.crtc.horz_blank_start) & 63;
-	unsigned const vlength = vertical_blank_length();
-	unsigned const hw = std::min(ht, (hlength ? hlength : 64) * dots * mult / div);
-	unsigned const vw = std::min(vt, vlength * interlace * vertical_divisor());
-	unsigned const hx = ((vga.crtc.horz_blank_start + (hlength ? hlength : 64)) * dots * mult / div) % ht;
-	unsigned const vy = ((vga.crtc.vert_blank_start + vlength) * interlace * vertical_divisor()) % vt;
-	// A fully blanked raster still needs a valid screen allocation; the
-	// blanking stage paints its single placeholder pixel black.
-	rectangle const visible(0, std::max(1U, ht - hw) - 1, 0, std::max(1U, vt - vw) - 1);
-	m_active_display = { s32((ht - hx) % ht), s32((vt - vy) % vt), s32(hd), s32(vd) };
+	// The monitor window, as the user's controls would set it. Keep the pixel
+	// and line counters and the U12 AppleColor timing GAL divider unchanged.
+	unsigned const line_rows = interlace * vertical_divisor();
+	unblanked_span const hspan = unblanked(ht, hd, horizontal_blank_first() * dots * mult / div % ht,
+		std::min(ht, horizontal_blank_length() * dots * mult / div));
+	unblanked_span const vspan = unblanked(vt, vd, vertical_blank_first() * line_rows % vt,
+		std::min(vt, vertical_blank_length() * line_rows));
+	double const line_hz = double(dotclock) / (double(ht) * div);
+	bool const vga_monitor = (m_monitor_override < 0 ? m_monitor->read() : m_monitor_override) & 1;
+	m_lcd_attached = vga_lcd();
+	monitor_window window;
+	int left = 0, top = 0;
+	bool signal = true;
+	if (m_lcd_attached)
+	{
+		// The window of the LCD monitor: the capture of the preset its
+		// controller picks. An interlaced signal shows both fields woven.
+		oti087_lcd::Timing timing;
+		int hsync = 0, vsync = 0;
+		signal = lcd_measure(timing, hsync, vsync);
+		m_lcd.follow(signal, timing);
+		std::array<s32, 11> const shape = lcd_shape(hsync, vsync);
+		if (m_lcd.needs_picture() || shape != m_lcd_shape)
+		{
+			m_lcd_shape = shape;
+			m_lcd.picture(lcd_picture(shape, interlace, m_ramdac->pixel_select(vga.attribute.data[0x11]), 3e-9 / 0.8 * dotclock / div));
+		}
+		auto const &capture = m_lcd.capture();
+		window = { hd, vd, m_lcd.supported() };
+		if (window.locked)
+		{
+			// Each ADC sample shows the pixel phase/64 of a sample after the
+			// start of its period.
+			auto const sample = [&] (int n) {
+				return int((hsync + (64 * s64(capture.hstart + n) + capture.phase) * ht / (64 * s64(capture.samples))) % ht);
+			};
+			int const x0 = sample(0), y0 = (vsync + capture.vstart + 1) * interlace % vt;
+			window.width = (sample(capture.width - 1) - x0 + ht) % ht + 1;
+			window.height = capture.height * interlace;
+			left = x0 < int(hd) ? -x0 : int(ht) - x0;
+			top = y0 < int(vd) ? -y0 : int(vt) - y0;
+		}
+	}
+	else
+	{
+		window = card_monitor(vga_monitor, line_hz, line_hz * interlace / vt, double(dotclock) / div, ht, vt,
+			hspan.length > 0 ? hspan.length : hd, vspan.length > 0 ? vspan.length : vd, hd, vd, interlace,
+			BIT(vga.miscellaneous_output, 6), BIT(vga.miscellaneous_output, 7) ^ BIT(m_ext[3], 5));
+		signal = sync_present();
+		if (!signal)
+			window.locked = false;
+	}
+	if (!window.locked)
+	{
+		// No picture, as on a monitor that cannot lock. Keep the screen
+		// allocation so that the guest-visible timing does not change.
+		window.width = hd;
+		window.height = vd;
+	}
+	// The lock follows at the vertical retrace once this timing has held for
+	// a whole frame (display_latch_tick).
+	if (window.locked != m_lock_candidate)
+	{
+		m_lock_candidate = window.locked;
+		m_lock_since = machine().time();
+	}
+	m_lock_rates = { line_hz, line_hz * interlace / vt, m_lcd_attached ? 2.0 : double(vga_monitor), double(signal),
+		double(window.bad_sync) };
+	unsigned width = std::clamp(window.width, 1U, ht), height = std::clamp(window.height, 1U, vt);
+	if (!m_lcd_attached || !window.locked)
+	{
+		left = window.locked ? active_offset(width, hd, hspan) : floor_half(int(width) - int(hd));
+		top = window.locked ? active_offset(height, vd, vspan) : floor_half(int(height) - int(vd));
+	}
+	if (window.locked && iigs_frame())
+	{
+		unsigned const side = (hd * 3 + 20) / 40;
+		width = std::min(hd + 2 * side, ht);
+		height = std::min(std::max(240U, vd + 19), vt);
+		left = side;
+		top = 19;
+	}
+	bool heavy = false;
+	if (window.locked && !vga_monitor && !iigs_frame())
+	{
+		auto const &crtc = vga.crtc;
+		int const characters = crtc.horz_total + 5;
+		int const hwidth = retrace_length(crtc.horz_retrace_start, crtc.horz_retrace_end & 31, 31, characters);
+		applecolor_window const placement = applecolor_placement(1 / line_hz, ht, hd,
+			connector_hsync() + 0.5 * hwidth * dots * mult / div, vt / interlace, vd / interlace,
+			crtc.vert_retrace_start * vertical_divisor(), interlace, vspan);
+		width = std::clamp(placement.width, 1, int(ht));
+		height = std::clamp(placement.height, 1, int(vt));
+		left = placement.left;
+		top = placement.top;
+		heavy = placement.heavy;
+	}
+	if (!window.h_hold && !window.v_hold && !heavy)
+		m_hold_rates = {};
+	else if (m_hold_rates[0] != m_lock_rates[0] || m_hold_rates[1] != m_lock_rates[1])
+	{
+		m_hold_rates = { m_lock_rates[0], m_lock_rates[1], double(window.h_hold), double(window.v_hold), double(heavy) };
+		m_hold_since = machine().time();
+		m_hold_shown = false;
+	}
+	// A window that starts left of counter zero starts in the preceding
+	// CRTC line. A linear pixel offset retains that carry when status and
+	// timers cross X=0.
+	unsigned const carry = left > 0 ? 1 : 0;
+	unsigned const hx = (ht - left) % ht;
+	unsigned const vy = (vt - top) % vt;
+	rectangle const visible(0, width - 1, 0, height - 1);
+	m_active_display = { s32(left), s32(top), s32(hd), s32(vd) };
 	m_display_origin = { s32(hx), s32(vy) };
-	// A monitor row starts in the preceding CRTC line's left border. A
-	// linear pixel offset retains that carry when status/timers cross X=0.
-	m_crtc_origin = ((vy + vt - (hx ? 1 : 0)) % vt) * ht + hx;
+	// CRTC line at the first line of the screen. An interlaced screen starts
+	// where it ends with the last visible line of the odd field, because the
+	// beam does that field last.
+	m_line_origin = interlace == 2 ? (vt + vt / 2 + (int(height) - top + 1) / 2 - int(height)) % vt : vy;
+	m_crtc_origin = ((m_line_origin + vt - carry) % vt) * ht + hx;
 	m_screen->set_output_interlace(interlace == 2, m_crtc_origin);
 	// screen_device anchors time at the end of its visible area. Rebase
 	// that anchor by the coordinate change, preserving subpixel time; a
 	// monitor crop must not change any guest-visible H/V or interrupt edge.
 	attoseconds_t const period = frame.as_attoseconds();
-	int const rows = (visible.height() - int(vd) + int(vy) - (hx ? 1 : 0) + int(vt) * 2) % int(vt);
+	int const rows = (visible.height() - int(vd) + m_line_origin - int(carry) + int(vt) * 2) % int(vt);
 	attotime const phase(0, rows * (period / vt) + hx * (period / (ht * vt)));
 	if (m_screen->width() != ht || m_screen->height() != vt ||
 		m_screen->visible_area() != visible || m_screen->frame_period() != frame || phase != m_origin_phase)
 	{
 		m_origin_phase = phase;
+		m_drawn_time = attotime::zero;
 		m_screen->configure(ht, vt, visible, period, phase);
 	}
 	std::array<u64, 8> const memory_raster{hd, vd, vga.crtc.horz_blank_start,
@@ -1195,14 +1937,31 @@ void oak_oti087_vga_device::recompute_params()
 	schedule_display_latch();
 }
 
+// A color goes from the Bt481's color registers to its palette, or back. For
+// that time the outputs hold their color (L481A_C p. 8). Its length is not
+// documented. It is less than six pixel clocks, the time from one access to the
+// next (p. 36); one access of the color RAM needs one clock.
+void oak_oti087_vga_device::hold_output()
+{
+	flush_display();
+	int const width = m_screen->width(), total = width * m_screen->height();
+	int const beam = m_screen->vpos() * width + m_screen->hpos();
+	m_held_pixel = (beam - m_screen->visible_area().height() * width - output_delay() + 2 * total) % total;
+	m_held_time = machine().time();
+}
+
 u8 oak_oti087_vga_device::dac_r(u8 rs)
 {
+	if (m_ramdac->moves_color(rs, false) && !machine().side_effects_disabled())
+		hold_output();
 	return m_ramdac->vga_r(rs);
 }
 
 void oak_oti087_vga_device::dac_w(u8 rs, u8 data)
 {
-	if (rs == 2 || rs == 1)
+	if (m_ramdac->moves_color(rs, true))
+		hold_output();
+	else if (rs == 2)
 		flush_display();
 	m_ramdac->vga_w(rs, data);
 	vga.dac.dirty = 1;
@@ -1282,8 +2041,13 @@ u8 oak_oti087_vga_device::linear_byte(u32 address) const
 
 void oak_oti087_vga_device::linear_byte_w(u32 address, u8 data)
 {
-	if (address < vga.svga_intf.vram_size)
-		vga.memory[storage_address(address)] = data;
+	if (address >= vga.svga_intf.vram_size)
+		return;
+	u8 &byte = vga.memory[storage_address(address)];
+	if (byte == data)
+		return;
+	before_vram_change(address, byte);
+	byte = data;
 }
 
 u8 oak_oti087_vga_device::mem_linear_r(offs_t offset)
@@ -1345,11 +2109,12 @@ void oak_oti087_vga_device::bus_memory_w(offs_t address, u8 data)
 	u32 offset;
 	if (!decode_memory(address, true, offset))
 		return;
-	access_complete();
+	// before_vram_change() needs the state of the DRAM from memory_wait().
 	if (packed())
 		packed_w(offset, data);
 	else
 		planar_w(offset, data);
+	access_complete();
 }
 
 u32 oak_oti087_vga_device::chain4_address(u32 address) const
@@ -1585,11 +2350,9 @@ void oak_oti087_vga_device::draw_packed(bitmap_rgb32 &bitmap, rectangle const &c
 	for (int y = cliprect.min_y; y <= cliprect.max_y; ++y)
 	{
 		row_state const row = display_row(y);
-		bool const split = row.split;
 		// Oak does not specify packed panning units. Model choice: byte-pan
 		// advances an eight-byte fetch; pel-pan advances a complete DAC pixel.
-		unsigned const pan = split && BIT(vga.attribute.data[0x10], 5) ? 0 : vga.attribute.pel_shift & 7;
-		u32 const address = row.address * 8 + vga.crtc.byte_panning * 8 + (pan - skew) * bytes;
+		u32 const address = row.address * 8 + vga.crtc.byte_panning * 8 + (pan_dots(row) - skew) * bytes;
 		// Repeated scanlines fetch the identical pixels. VRAM and DAC state
 		// stay fixed inside this callback's barrier; copy only this clip's
 		// completed span, before the cursor/overscan layers are applied.
@@ -1638,31 +2401,69 @@ void oak_oti087_vga_device::draw_packed(bitmap_rgb32 &bitmap, rectangle const &c
 	}
 }
 
-rgb_t oak_oti087_vga_device::attribute_color(u8 index) const
+// Eight-bit pixel that a four-bit one gives through the attribute controller's
+// palette.
+u8 oak_oti087_vga_device::attribute_index(u8 index) const
 {
 	index &= vga.attribute.data[0x12] & 15;
 	u8 palette = vga.attribute.data[index];
 	if (BIT(vga.attribute.data[0x10], 7))
 		palette = (palette & 15) | ((vga.attribute.data[0x14] & 3) << 4);
-	palette |= (vga.attribute.data[0x14] & 12) << 4;
-	return m_ramdac->pixel_select(palette);
+	return palette | (vga.attribute.data[0x14] & 12) << 4;
+}
+
+rgb_t oak_oti087_vga_device::attribute_color(u8 index) const
+{
+	return m_ramdac->pixel_select(attribute_index(index));
+}
+
+unsigned oak_oti087_vga_device::pan_dots(row_state const &row) const
+{
+	if (row.split && BIT(vga.attribute.data[0x10], 5))
+		return 0;
+	u8 const shift = vga.attribute.pel_shift;
+	if (!packed() && !vga.gc.alpha_dis && !BIT(vga.sequencer.data[1], 0))
+		return (shift + 1) % 9;
+	return shift & (paired_pixels() ? 6 : 7);
+}
+
+// Dots of a character in a row of text: one bit for each of nine dots, and the
+// two colors, before the attribute controller's palette.
+template <bool ScanTest>
+oak_oti087_vga_device::text_cell oak_oti087_vga_device::read_text(row_state const &row, unsigned character) const
+{
+	// Standard VGA character/attribute planes 0/1 and font plane2. Use the
+	// same physical VRAM translation as CPU accesses, including odd/even mode.
+	bool const blink = BIT(vga.attribute.data[0x10], 3);
+	auto const frame = m_screen->frame_number();
+	bool const extended = BIT(vga.sequencer.data[4], 1);
+	bool const two_fonts = extended && m_character_map[0] != m_character_map[1];
+	unsigned const glyph_row = row.scan;
+	u32 const cell = row.address + vga.crtc.byte_panning + character / (vga.crtc.div4 ? 4 : vga.crtc.div2 ? 2 : 1);
+	u32 const address = display_address(cell, glyph_row) * 4;
+	u8 const ch = linear_byte(address), attr = ScanTest ? m_system_data : linear_byte(address + 1);
+	unsigned const bank = !extended ? 0 : m_character_map[BIT(attr, 3)];
+	u32 const font = bank * 0x2000 + ch * 32 + (glyph_row & 31);
+	u8 const glyph = ScanTest ? 0xff : linear_byte(font * 4 + 2);
+	unsigned pattern = (unsigned(glyph) << 1) | ((ch & 0xe0) == 0xc0 && BIT(vga.attribute.data[0x10], 2) && BIT(glyph, 0));
+	// IBM monochrome attributes and 2-99: underline keeps the ninth
+	// dot clear except on enabled C0..DF line-graphics characters.
+	if ((attr & 0x77) == 1 && glyph_row == vga.crtc.underline_loc)
+		pattern = 0x1fe | (((ch & 0xe0) == 0xc0) && BIT(vga.attribute.data[0x10], 2));
+	if (character % serializer_period())
+		pattern = 0; // exhausted eight-bit serializer between reloads
+	if (blink && BIT(frame, 5) && BIT(attr, 7))
+		pattern = 0;
+	if (vga.crtc.cursor_enable && BIT(frame, 4) && cell == vga.crtc.cursor_addr + vga.crtc.cursor_skew && glyph_row >= vga.crtc.cursor_scan_start &&
+		glyph_row <= vga.crtc.cursor_scan_end)
+		pattern = 0x1ff;
+	return {u16(pattern), u8(attr & (two_fonts ? 7 : 15)), u8((attr >> 4) & (blink ? 7 : 15))};
 }
 
 template <bool ScanTest>
 void oak_oti087_vga_device::draw_text(bitmap_rgb32 &bitmap, rectangle const &cliprect, int ox, int oy)
 {
-	// Standard VGA character/attribute planes 0/1 and font plane2. Use the
-	// same physical VRAM translation as CPU accesses, including odd/even mode.
 	unsigned const dots = BIT(vga.sequencer.data[1], 0) ? 8 : 9;
-	unsigned const pan = dots == 9 ? (vga.attribute.pel_shift + 1) % 9 : vga.attribute.pel_shift & 7;
-	bool const blink = BIT(vga.attribute.data[0x10], 3);
-	auto const frame = m_screen->frame_number();
-	bool const blink_off = BIT(frame, 5);
-	bool const cursor_frame = BIT(frame, 4);
-	bool const extended = BIT(vga.sequencer.data[4], 1);
-	bool const two_fonts = extended && m_character_map[0] != m_character_map[1];
-	unsigned const load = serializer_period();
-	unsigned const count_divisor = vga.crtc.div4 ? 4 : vga.crtc.div2 ? 2 : 1;
 	unsigned const skew = display_skew();
 	std::array<u32, 16> colors;
 	for (unsigned i = 0; i != colors.size(); ++i)
@@ -1670,38 +2471,17 @@ void oak_oti087_vga_device::draw_text(bitmap_rgb32 &bitmap, rectangle const &cli
 	for (int y = cliprect.min_y; y <= cliprect.max_y; ++y)
 	{
 		row_state const row = display_row(y);
-		bool const split = row.split;
-		unsigned const glyph_row = row.scan;
-		u32 const start = row.address + vga.crtc.byte_panning;
-		unsigned const row_pan = (split && BIT(vga.attribute.data[0x10], 5)) ? 0 : pan;
+		unsigned const pan = pan_dots(row);
 		for (int x = cliprect.min_x; x <= cliprect.max_x;)
 		{
-			unsigned const dx = x - skew + row_pan;
-			u32 const cell = start + dx / (dots * count_divisor);
-			u32 const address = display_address(cell, glyph_row) * 4;
-			u8 const ch = linear_byte(address), attr = ScanTest ? m_system_data : linear_byte(address + 1);
-			unsigned const bank = !extended ? 0 : m_character_map[BIT(attr, 3)];
-			u32 const font = bank * 0x2000 + ch * 32 + (glyph_row & 31);
-			u8 const glyph = ScanTest ? 0xff : linear_byte(font * 4 + 2);
-			unsigned column = dx % dots;
 			// The character, font and attribute are identical across this
-			// cell's clipped span. Keep the ninth dot, blink and cursor rules.
-			unsigned pattern = (unsigned(glyph) << 1) | ((ch & 0xe0) == 0xc0 && BIT(vga.attribute.data[0x10], 2) && BIT(glyph, 0));
-			// IBM monochrome attributes and 2-99: underline keeps the ninth
-			// dot clear except on enabled C0..DF line-graphics characters.
-			if ((attr & 0x77) == 1 && glyph_row == vga.crtc.underline_loc)
-				pattern = 0x1fe | (((ch & 0xe0) == 0xc0) && BIT(vga.attribute.data[0x10], 2));
-			if ((dx / dots) % load)
-				pattern = 0; // exhausted eight-bit serializer between reloads
-			if (blink && blink_off && BIT(attr, 7))
-				pattern = 0;
-			if (vga.crtc.cursor_enable && cursor_frame && cell == vga.crtc.cursor_addr + vga.crtc.cursor_skew && glyph_row >= vga.crtc.cursor_scan_start &&
-				glyph_row <= vga.crtc.cursor_scan_end)
-				pattern = 0x1ff;
-			u32 const foreground = colors[attr & (two_fonts ? 7 : 15)], background = colors[(attr >> 4) & (blink ? 7 : 15)];
+			// cell's clipped span.
+			unsigned const dx = x - skew + pan;
+			text_cell const cell = read_text<ScanTest>(row, dx / dots);
+			unsigned column = dx % dots;
 			int const end = x + std::min(dots - column, unsigned(cliprect.max_x - x + 1));
 			for (; x < end; ++x, ++column)
-				bitmap.pix(y + oy, x + ox) = BIT(pattern, 8 - column) ? foreground : background;
+				bitmap.pix(y + oy, x + ox) = colors[BIT(cell.pattern, 8 - column) ? cell.foreground : cell.background];
 		}
 	}
 }
@@ -1735,14 +2515,46 @@ void oak_oti087_vga_device::draw_vga256(bitmap_rgb32 &bitmap, rectangle const &c
 	draw_graphics(bitmap, cliprect, ox, oy);
 }
 
+// One dot of a row in a VGA graphics mode: the attribute controller's four
+// input wires, after the plane enable.
+u8 oak_oti087_vga_device::graphics_dot(row_state const &row, unsigned dot) const
+{
+	bool const nine = !BIT(vga.sequencer.data[1], 0);
+	unsigned const character = nine ? dot / 9 : dot / 8;
+	if (character % serializer_period())
+		return 0; // no reload; shifted-out stages are zero (model choice)
+	u32 const counter = row.address + vga.crtc.byte_panning + character / (vga.crtc.div4 ? 4 : vga.crtc.div2 ? 2 : 1);
+	u32 const address = display_address(counter, row.scan) * 4;
+	unsigned const bit = nine ? dot % 9 : dot & 7;
+	if (bit == 8) return 0; // graphics in 9-dot timing: no ninth serializer bit
+	u8 color = 0;
+	if (vga.gc.shift256)
+	{
+		// Each map supplies its high nibble followed by its low nibble.
+		// This also defines the previously missing C256 + PW=0 case.
+		color = (linear_byte(address + bit / 2) >> ((bit & 1) ? 0 : 4)) & 15;
+	}
+	else if (vga.gc.shift_reg)
+	{
+		// CGA interleave: four two-bit pixels from maps 0/2, then
+		// four from maps 1/3. Maps 2/3 provide attribute bits 3:2.
+		unsigned const map = bit / 4, shift = 6 - 2 * (bit & 3);
+		color = ((linear_byte(address + map) >> shift) & 3) |
+			(((linear_byte(address + map + 2) >> shift) & 3) << 2);
+	}
+	else
+		for (unsigned p = 0; p != 4; ++p)
+			color |= BIT(linear_byte(address + p), 7 - bit) << p;
+	return color & vga.attribute.data[0x12] & 15;
+}
+
 void oak_oti087_vga_device::draw_graphics(bitmap_rgb32 &bitmap, rectangle const &cliprect, int ox, int oy)
 {
 	// IBM 2-84: all serializers feed the same four attribute input wires.
 	// PW pairs consecutive samples into one byte; without PW each sample
 	// goes through the sixteen palette registers and Color Select.
-	bool const pair = BIT(vga.attribute.data[0x10], 6);
+	bool const pair = paired_pixels();
 	unsigned const count_divisor = vga.crtc.div4 ? 4 : vga.crtc.div2 ? 2 : 1;
-	unsigned const load = serializer_period();
 	unsigned const skew = display_skew();
 	u8 const planes = vga.attribute.data[0x12] & 15;
 	bool const nine = !BIT(vga.sequencer.data[1], 0);
@@ -1752,47 +2564,16 @@ void oak_oti087_vga_device::draw_graphics(bitmap_rgb32 &bitmap, rectangle const 
 	for (int y = cliprect.min_y; y <= cliprect.max_y; ++y)
 	{
 		row_state const row = display_row(y);
-		bool const split = row.split;
-		unsigned const row_scan = row.scan;
-		u32 const start = row.address + vga.crtc.byte_panning;
-		unsigned const pan = split && BIT(vga.attribute.data[0x10], 5) ? 0 :
-			pair ? vga.attribute.pel_shift & 6 : vga.attribute.pel_shift & 7;
-		auto sample = [&](unsigned dot) -> u8 {
-			unsigned const character = nine ? dot / 9 : dot / 8;
-			if (character % load)
-				return 0; // no reload; shifted-out stages are zero (model choice)
-			u32 const counter = start + character / count_divisor;
-			u32 const address = display_address(counter, row_scan) * 4;
-			unsigned const bit = nine ? dot % 9 : dot & 7;
-			if (bit == 8) return 0; // graphics in 9-dot timing: no ninth serializer bit
-			u8 color = 0;
-			if (vga.gc.shift256)
-			{
-				// Each map supplies its high nibble followed by its low nibble.
-				// This also defines the previously missing C256 + PW=0 case.
-				color = (linear_byte(address + bit / 2) >> ((bit & 1) ? 0 : 4)) & 15;
-			}
-			else if (vga.gc.shift_reg)
-			{
-				// CGA interleave: four two-bit pixels from maps 0/2, then
-				// four from maps 1/3. Maps 2/3 provide attribute bits 3:2.
-				unsigned const map = bit / 4, shift = 6 - 2 * (bit & 3);
-				color = ((linear_byte(address + map) >> shift) & 3) |
-					(((linear_byte(address + map + 2) >> shift) & 3) << 2);
-			}
-			else
-				for (unsigned p = 0; p != 4; ++p)
-					color |= BIT(linear_byte(address + p), 7 - bit) << p;
-			return color & planes;
-		};
+		unsigned const pan = pan_dots(row);
 		// Keep the ordinary 8-bit VGA path at one byte fetch per pixel.
 		// Unused nibble/9-dot/plane-disable features add no per-pixel work.
-		if (vga.gc.shift256 && pair && planes == 15 && load == 1 && !nine)
+		if (vga.gc.shift256 && pair && planes == 15 && serializer_period() == 1 && !nine)
 		{
+			u32 const start = row.address + vga.crtc.byte_panning;
 			for (int x = cliprect.min_x; x <= cliprect.max_x; ++x)
 			{
 				unsigned const dx = x - skew + pan / 2;
-				u32 const address = display_address(start + dx / (4 * count_divisor), row_scan);
+				u32 const address = display_address(start + dx / (4 * count_divisor), row.scan);
 				bitmap.pix(y + oy, x + ox) = m_ramdac->pixel_select(linear_byte((address << 2) | (dx & 3)));
 			}
 			continue;
@@ -1800,7 +2581,8 @@ void oak_oti087_vga_device::draw_graphics(bitmap_rgb32 &bitmap, rectangle const 
 		for (int x = cliprect.min_x; x <= cliprect.max_x; ++x)
 		{
 			unsigned const dot = (x - skew) * (pair ? 2 : 1) + pan;
-			bitmap.pix(y + oy, x + ox) = pair ? u32(m_ramdac->pixel_select((sample(dot) << 4) | sample(dot + 1))) : colors[sample(dot)];
+			bitmap.pix(y + oy, x + ox) = pair ? u32(m_ramdac->pixel_select((graphics_dot(row, dot) << 4) | graphics_dot(row, dot + 1)))
+				: colors[graphics_dot(row, dot)];
 		}
 	}
 }
@@ -1811,43 +2593,60 @@ bool oak_oti087_vga_device::blanked(int x, int y) const
 	unsigned const dots = BIT(vga.sequencer.data[1], 0) ? 8 : 9;
 	int const hx = x * pixel_divisor() / (dots * horizontal_multiplier());
 	int const vy = y / ((BIT(m_ext[0x14], 7) ? 2 : 1) * vertical_divisor());
-	int const hb = (vga.crtc.horz_blank_end - vga.crtc.horz_blank_start) & 63;
-	int const vb = vertical_blank_length();
-	return (hx - vga.crtc.horz_blank_start + ht * 2) % ht < (hb ? hb : 64) ||
-		(vy - vga.crtc.vert_blank_start + vt * 2) % vt < vb;
+	return (hx - int(horizontal_blank_first()) + ht * 2) % ht < int(horizontal_blank_length()) ||
+		(vy - int(vertical_blank_first()) + vt * 2) % vt < int(vertical_blank_length());
 }
 
-u8 oak_oti087_vga_device::cursor_background_index(row_state const &row, int x) const
+// Eight-bit pixel at x of a displayed row, before the Bt481's palette and
+// mask. With more than eight bits for a pixel, this is its first byte.
+u8 oak_oti087_vga_device::pixel_index(row_state const &row, int x) const
 {
-	// Resolve only inverted cursor pixels, before the Bt481 palette/mask.
-	// Reuse the background's row history and address mux; the ordinary
-	// rendering loops need no index buffer or per-pixel cursor condition.
-	bool const reset_pan = row.split && BIT(vga.attribute.data[0x10], 5);
-	unsigned const dx = x - display_skew();
+	unsigned const pan = pan_dots(row), dx = x - display_skew();
+	bool const test = scan_test();
 	if (packed())
+		return test ? 0xff : linear_byte(row.address * 8 + vga.crtc.byte_panning * 8 + (dx + pan) * m_ramdac->bytes_per_pixel());
+	if (!vga.gc.alpha_dis)
 	{
-		unsigned const pan = reset_pan ? 0 : vga.attribute.pel_shift & 7;
-		return linear_byte(row.address * 8 + vga.crtc.byte_panning * 8 + dx + pan);
+		unsigned const dots = BIT(vga.sequencer.data[1], 0) ? 8 : 9;
+		unsigned const character = (dx + pan) / dots, column = (dx + pan) % dots;
+		text_cell const cell = test ? read_text<true>(row, character) : read_text<false>(row, character);
+		return attribute_index(BIT(cell.pattern, 8 - column) ? cell.foreground : cell.background);
 	}
-	// Standard VGA C256 + paired PELs: the same two serializer nibbles
-	// as draw_graphics, including plane enables, shift-load and nine dots.
-	u32 const start = row.address + vga.crtc.byte_panning;
-	unsigned const count_divisor = vga.crtc.div4 ? 4 : vga.crtc.div2 ? 2 : 1;
-	unsigned const load = serializer_period();
-	bool const nine = !BIT(vga.sequencer.data[1], 0);
-	unsigned const dot = dx * 2 + (reset_pan ? 0 : vga.attribute.pel_shift & 6);
-	auto sample = [&](unsigned position) -> u8 {
-		unsigned const character = nine ? position / 9 : position / 8;
-		unsigned const bit = nine ? position % 9 : position & 7;
-		if (character % load || bit == 8)
-			return 0;
-		u32 const address = display_address(start + character / count_divisor, row.scan) * 4;
-		return (linear_byte(address + bit / 2) >> ((bit & 1) ? 0 : 4)) & vga.attribute.data[0x12] & 15;
-	};
-	return (sample(dot) << 4) | sample(dot + 1);
+	auto const sample = [&] (unsigned dot) -> u8 { return test ? vga.attribute.data[0x12] & 15 : graphics_dot(row, dot); };
+	if (!paired_pixels())
+		return attribute_index(sample(dx + pan));
+	return sample(dx * 2 + pan) << 4 | sample(dx * 2 + pan + 1);
 }
 
-template <bool ScanTest>
+// Pixel that goes into the Bt481 now. An EGA gives zeros in the blanking,
+// because its monitor connects directly to these outputs; the same is assumed
+// here. This pixel never has the hardware cursor, because the status bits are
+// documented as outputs of the attribute controller.
+u8 oak_oti087_vga_device::output_pixel()
+{
+	int const width = m_screen->width(), total = width * m_screen->height();
+	int const position = (crtc_vpos() * width + crtc_hpos() - output_delay() + total) % total;
+	int const x = position % width, line = position / width;
+	int const fields = get_interlace_mode() ? 2 : 1, lines = m_screen->height() / fields;
+	int const y = line % lines * fields + line / lines;
+	if ((vga.sequencer.data[0] & 3) != 3 || BIT(vga.sequencer.data[1], 5) || blanked(x, y))
+		return 0;
+	if (!BIT(vga.attribute.index, 5) || !active_raster().contains(x, y) || x < int(display_skew()))
+		return vga.attribute.data[0x11];
+	// Bytes that changed after the FIFO had read them for this pixel.
+	auto const swap = [this] (old_byte &old) { std::swap(vga.memory[storage_address(old.address)], old.data); };
+	int const start = m_crtc_origin + m_screen->visible_area().height() * width;
+	int const drawn = (position - start + 2 * total) % total;
+	bool const current = !m_old_bytes.empty() &&
+		machine().time() - m_old_bytes.back().time <= m_screen->frame_period() * drawn / total;
+	auto const first = !current ? m_old_bytes.end() : std::upper_bound(m_old_bytes.begin(), m_old_bytes.end(), drawn,
+		[] (int value, old_byte const &old) { return value < old.position; });
+	std::for_each(std::make_reverse_iterator(m_old_bytes.end()), std::make_reverse_iterator(first), swap);
+	u8 const pixel = pixel_index(display_row(y), x);
+	std::for_each(first, m_old_bytes.end(), swap);
+	return pixel;
+}
+
 void oak_oti087_vga_device::draw_cursor(bitmap_rgb32 &bitmap, rectangle const &cliprect, int ox, int oy)
 {
 	u8 const control = m_ext[0x4c];
@@ -1918,20 +2717,12 @@ void oak_oti087_vga_device::draw_cursor(bitmap_rgb32 &bitmap, rectangle const &c
 				u8 index = vga.attribute.data[0x11]; // overscan is also indexed
 				if (active_raster().contains(x, y) && x >= int(display_skew()))
 				{
-					if constexpr (ScanTest)
+					if (index_y != y)
 					{
-						u8 const nibble = vga.attribute.data[0x12] & 15;
-						index = packed() ? 0xff : (nibble << 4) | nibble;
+						index_y = y;
+						index_row = display_row(y);
 					}
-					else
-					{
-						if (index_y != y)
-						{
-							index_y = y;
-							index_row = display_row(y);
-						}
-						index = cursor_background_index(index_row, x);
-					}
+					index = pixel_index(index_row, x);
 				}
 				bitmap.pix(y + oy, x + ox) = m_ramdac->pixel_select(index ^ 0xff);
 				break;
@@ -1961,10 +2752,9 @@ u32 oak_oti087_vga_device::draw_raster(bitmap_rgb32 &bitmap, rectangle const &cl
 		bitmap.fill(m_ramdac->pixel_select(vga.attribute.data[0x11]), output_span(active, ox, oy));
 		active.min_x = std::max(active.min_x, int(skew));
 	}
-	bool const test = scan_test();
 	if (!active.empty())
 	{
-		if (test)
+		if (scan_test())
 			draw_scan_test(bitmap, active, ox, oy);
 		else if (packed())
 			draw_packed(bitmap, active, ox, oy);
@@ -1977,20 +2767,19 @@ u32 oak_oti087_vga_device::draw_raster(bitmap_rgb32 &bitmap, rectangle const &cl
 		else
 			draw_graphics(bitmap, active, ox, oy);
 	}
-	if (test)
-		draw_cursor<true>(bitmap, bounds, ox, oy);
-	else
-		draw_cursor(bitmap, bounds, ox, oy);
+	draw_cursor(bitmap, bounds, ox, oy);
+	// The IIgs frame is border color, also where the signal blanks.
+	if (iigs_frame())
+		return 0;
 	// Apply the programmed blanking intervals, including intervals moved
 	// inside active display. Ordinary modes have no horizontal intersection;
 	// do not add a blanking test to their pixel loops.
 	unsigned const dots = BIT(vga.sequencer.data[1], 0) ? 8 : 9;
 	int const ht = vga.crtc.horz_total + 5, vt = vga.crtc.vert_total + 2;
 	int const unit = dots * horizontal_multiplier();
-	int const hb = vga.crtc.horz_blank_start % ht;
-	int const hw = (vga.crtc.horz_blank_end - vga.crtc.horz_blank_start) & 63;
-	int const he = hb + (hw ? hw : 64);
-	int const vb = vga.crtc.vert_blank_start % vt;
+	int const hb = horizontal_blank_first() % ht;
+	int const he = hb + horizontal_blank_length();
+	int const vb = vertical_blank_first() % vt;
 	int const vw = vertical_blank_length();
 	int const repeat = vertical_divisor() * (get_interlace_mode() ? 2 : 1);
 	auto black_span = [&](int y, int left, int right) {
@@ -2014,22 +2803,113 @@ u32 oak_oti087_vga_device::draw_raster(bitmap_rgb32 &bitmap, rectangle const &cl
 // Convert only at the screen boundary. Renderers, row history, line compare
 // and cursor coordinates remain in CRTC space. Splitting at the two wraps
 // gives at most four spans, each with a constant destination offset.
-u32 oak_oti087_vga_device::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, rectangle const &cliprect)
+void oak_oti087_vga_device::draw_window(bitmap_rgb32 &bitmap, rectangle const &area)
 {
-	rectangle const bounds = cliprect & bitmap.cliprect();
-	int const w = screen.width(), h = screen.height();
-	for (int y = bounds.min_y; y <= bounds.max_y;)
+	int const w = m_screen->width(), h = m_screen->height();
+	for (int y = area.min_y; y <= area.max_y;)
 	{
 		int const cy = (y + m_display_origin[1]) % h;
-		int const ny = std::min(bounds.max_y + 1, y + h - cy);
-		for (int x = bounds.min_x; x <= bounds.max_x;)
+		int const ny = std::min(area.max_y + 1, y + h - cy);
+		for (int x = area.min_x; x <= area.max_x;)
 		{
 			int const cx = (x + m_display_origin[0]) % w;
-			int const nx = std::min(bounds.max_x + 1, x + w - cx);
+			int const nx = std::min(area.max_x + 1, x + w - cx);
 			draw_raster(bitmap, rectangle(cx, cx + nx - x - 1, cy, cy + ny - y - 1), x - cx, y - cy);
 			x = nx;
 		}
 		y = ny;
+	}
+}
+
+// Draw rows that the beam does one after the other. line is that of the first
+// row, counted from the start of the screen's vertical blanking. Pixels before
+// the position of an old byte still show it.
+void oak_oti087_vga_device::draw_span(bitmap_rgb32 &bitmap, rectangle const &area, int line)
+{
+	int x = area.min_x, y = area.min_y;
+	auto const draw_before = [&] (int end_y, int end_x) {
+		while (y <= area.max_y && (y < end_y || (y == end_y && x < end_x)))
+		{
+			int const right = y == end_y ? std::min(area.max_x, end_x - 1) : area.max_x;
+			int const bottom = x == area.min_x && y < end_y ? std::min(area.max_y, end_y - 1) : y;
+			draw_window(bitmap, rectangle(x, right, y, bottom));
+			x = right == area.max_x ? area.min_x : right + 1;
+			y = right == area.max_x ? bottom + 1 : y;
+		}
+	};
+	auto const swap = [this] (old_byte &old) { std::swap(vga.memory[storage_address(old.address)], old.data); };
+	int const width = m_screen->width();
+	auto const hold = [&] {
+		int const held_y = m_held_pixel / width - line + area.min_y, held_x = m_held_pixel % width;
+		if (m_held_pixel < 0 || !area.contains(held_x, held_y))
+			return;
+		if (held_x > m_screen->visible_area().min_x && machine().time() - m_held_time < m_screen->frame_period())
+			bitmap.pix(held_y, held_x) = bitmap.pix(held_y, held_x - 1);
+		m_held_pixel = -1;
+	};
+	while (!m_old_bytes.empty())
+	{
+		int const end_y = m_old_bytes.front().position / width - line + area.min_y;
+		int const end_x = m_old_bytes.front().position % width;
+		// Newest first: a byte that changed twice then gets its oldest value.
+		std::for_each(m_old_bytes.rbegin(), m_old_bytes.rend(), swap);
+		draw_before(end_y, end_x);
+		std::for_each(m_old_bytes.begin(), m_old_bytes.end(), swap);
+		if (end_y > area.max_y || (end_y == area.max_y && end_x > area.max_x + 1))
+			return hold();
+		m_old_bytes.erase(m_old_bytes.begin());
+	}
+	draw_before(area.max_y + 1, 0);
+	hold();
+}
+
+// A beam does all rows of the even field before those of the odd one, so an
+// interlaced picture is not drawn in the order of the screen's rows. pixels is
+// how much of the screen's frame has passed, from the start of its vertical
+// blanking. This draws the frame up to end.
+void oak_oti087_vga_device::draw_fields(int pixels, int end)
+{
+	rectangle const &visible = m_screen->visible_area();
+	int const width = m_screen->width(), height = m_screen->height(), total = width * height;
+	if (m_fields.width() != visible.width() || m_fields.height() != visible.height())
+		m_fields.allocate(visible.width(), visible.height());
+	attotime const now = machine().time();
+	int start = now - m_fields_time > m_screen->frame_period() * pixels / total ? 0 : m_fields_drawn;
+	while (start < end)
+	{
+		int const line = start / width, x = start % width, next = std::min(end, start + width - x);
+		int const crtc_line = (line + visible.height() + m_line_origin) % height;
+		int const row = crtc_line % (height / 2) * 2 + crtc_line / (height / 2);
+		int const y = (row - m_display_origin[1] + height) % height;
+		rectangle const area = rectangle(x, x + next - start - 1, y, y) & visible;
+		if (!area.empty())
+			draw_span(m_fields, area, line);
+		start = next;
+	}
+	m_fields_drawn = start;
+	m_fields_time = now;
+}
+
+u32 oak_oti087_vga_device::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, rectangle const &cliprect)
+{
+	rectangle const bounds = cliprect & bitmap.cliprect();
+	if (m_out_of_range)
+	{
+		bitmap.fill(rgb_t::black(), bounds);
+		return 0;
+	}
+	if (!m_old_bytes.empty() && machine().time() - m_old_bytes.front().time >= screen.frame_period())
+		m_old_bytes.clear();
+	if (!get_interlace_mode())
+		draw_span(bitmap, bounds, bounds.min_y + screen.height() - screen.visible_area().height());
+	else
+	{
+		// This call comes at the end of the screen's frame, at the start of
+		// its vertical blanking.
+		int const total = screen.width() * screen.height();
+		draw_fields(total, total);
+		m_fields_drawn = 0;
+		copybitmap(bitmap, m_fields, 0, 0, 0, 0, bounds);
 	}
 	return 0;
 }
@@ -2049,5 +2929,8 @@ attotime oak_oti087_vga_device::time_until_crtc_pos(int y, int x) const
 {
 	int const width = m_screen->width(), total = width * m_screen->height();
 	int const position = (y * width + x - m_crtc_origin + total) % total;
-	return m_screen->time_until_pos(position / width, position % width);
+	attotime const next = m_screen->time_until_pos(position / width, position % width);
+	// time_until_pos() gives the next frame for a position less than half a pixel
+	// ahead, so a register write just before an event would delay it by a frame.
+	return next > m_screen->frame_period() ? next - m_screen->frame_period() : next;
 }

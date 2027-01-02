@@ -35,7 +35,7 @@ public:
 	u16 m_glu_log_intended_address = 0;
 	u8 m_glu_log_intended_control = 15;
 	int64_t m_glu_log_last_cycle = -1;
-	u64 m_glu_log_counts[6]{};
+	u64 m_glu_log_counts[5]{};
 	attotime m_glu_log_summary_at;
 	u32 m_glu_ram = 0;
 	u32 m_glu_land[32][7]{}, m_glu_repl[32][7]{};
@@ -132,7 +132,7 @@ void apple2gs_state::trace_state::sndglu_log_event(unsigned kind, std::string de
 	const std::string prefix = sndglu_log_prefix(m_glu_log_context);
 	const std::string state = "; " + sndglu_log_cpu_state();
 	emit("%s%s%s\n", prefix, details, state);
-	static const char *const kinds[] = { "busy data write", "busy control write", "busy address-low write", "busy address-high write", "busy data read", "data setup change" };
+	static const char *const kinds[] = { "busy data write", "busy control write", "busy address-low write", "busy address-high write", "busy data read" };
 	emit("%sCPU/stack for %s%s; call trace (best guess; pushed data may look like returns): %s\n",
 		prefix, kinds[kind], state, sndglu_log_stack());
 }
@@ -141,10 +141,10 @@ void apple2gs_state::trace_state::sndglu_log_summary()
 {
 	if (std::none_of(std::begin(m_glu_log_counts), std::end(m_glu_log_counts), [](u64 count) { return count != 0; }))
 		return;
-	emit("%slast interval: busy data writes=%llu, busy control writes=%llu, busy address-low writes=%llu, busy address-high writes=%llu, busy data reads=%llu, setup changes=%llu\n",
+	emit("%slast interval: busy data writes=%llu, busy control writes=%llu, busy address-low writes=%llu, busy address-high writes=%llu, busy data reads=%llu\n",
 		sndglu_log_prefix(m_glu_log_context), (unsigned long long)m_glu_log_counts[0], (unsigned long long)m_glu_log_counts[1],
 		(unsigned long long)m_glu_log_counts[2], (unsigned long long)m_glu_log_counts[3],
-		(unsigned long long)m_glu_log_counts[4], (unsigned long long)m_glu_log_counts[5]);
+		(unsigned long long)m_glu_log_counts[4]);
 	std::fill(std::begin(m_glu_log_counts), std::end(m_glu_log_counts), 0);
 }
 
@@ -152,8 +152,7 @@ void apple2gs_state::trace_state::sndglu_log_access(unsigned port, bool read, u8
 {
 	if (m_owner.machine().side_effects_disabled())
 		return;
-	const u64 slot = m_owner.sndglu_slot();
-	const attotime now = m_owner.bt_at(slot + ((read && port == 13) ? 7 * BT_CLK : sndglu_slot_len(slot)));
+	const attotime now = m_owner.sndglu_now();
 	const u64 ticks = now.as_ticks(A2GS_14M);
 	const int64_t cycle = (ticks / 912) * 65 + std::min<u64>((ticks % 912) / 14, 64);
 	m_glu_log_context = { now, m_glu_log_last_cycle < 0 ? -1 : cycle - m_glu_log_last_cycle,
@@ -169,10 +168,11 @@ void apple2gs_state::trace_state::sndglu_log_access(unsigned port, bool read, u8
 	{
 		return util::string_format("%s $%04X", ram ? "sound RAM" : "DOC register", ram ? address : address & 0xff);
 	};
-	const bool busy = m_owner.m_sndglu_pending && now < m_owner.m_sndglu_busy_until;
+	const bool busy = m_owner.m_sndglu_pending;
+	const bool fixed = now >= m_owner.m_sndglu_host_rise + attotime::from_nsec(SNDGLU_ROW);
 	if (busy && !read && port != 13)
 	{
-		const u16 next = port == 12 ? (BIT(data, 6) ? m_owner.m_sndglu_addr : m_owner.m_sndglu_addr & 0xff)
+		const u16 next = port == 12 ? m_owner.m_sndglu_addr
 			: port == 14 ? (m_owner.m_sndglu_addr & 0xff00) | data : (m_owner.m_sndglu_addr & 0xff) | (u16(data) << 8);
 		sndglu_log_event(port == 12 ? 1 : port - 12,
 			util::string_format("$C03%X write $%02X while busy; local register changes; pending %s; candidate target %s (was %s); see address-lock state",
@@ -187,9 +187,9 @@ void apple2gs_state::trace_state::sndglu_log_access(unsigned port, bool read, u8
 		else
 		{
 			const std::string old = m_owner.m_sndglu_pend_read ? "pending read" : util::string_format("pending byte $%02X", m_owner.m_sndglu_pend_data);
-			sndglu_log_event(0, util::string_format("$C03D write $%02X while busy updates holding latch (%s); current target %s; direction/address may already be committed; program requested %s", data, old, target, requested));
-			if (!m_owner.m_sndglu_landed && !m_owner.m_sndglu_pend_read && !m_owner.m_sndglu_pend_ram && data != m_owner.m_sndglu_pend_data && m_owner.m_sndglu_transfer_at - now < attotime::from_nsec(150))
-				sndglu_log_event(5, util::string_format("DOC data changed $%02X -> $%02X inside 150ns setup; %.1fns before transfer to %s", m_owner.m_sndglu_pend_data, data, (m_owner.m_sndglu_transfer_at - now).as_double() * 1.0e9, target));
+			sndglu_log_event(0, util::string_format("$C03D write $%02X while busy %s %s; current target %s; program requested %s", data, fixed ? "is lost after" : "replaces", old, target, requested));
+			if (fixed || !m_owner.m_sndglu_pend_read)
+				sndglu_tally(m_owner.m_sndglu_addr, false);
 		}
 	}
 	if (port == 13 && BIT(m_glu_log_intended_control, 5))

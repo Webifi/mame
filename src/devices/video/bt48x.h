@@ -28,10 +28,16 @@ public:
 	// Four-register interface with RS2 grounded. L481A_C pp9-11,19-20.
 	uint8_t vga_r(offs_t rs);
 	void vga_w(offs_t rs, uint8_t data);
+	// Does this access move a color between the color registers and the palette
+	// (L481A_C p. 6)? The third color access does, and a new read address.
+	bool moves_color(offs_t rs, bool write) const { return (rs & 3) == 1 ? m_addr_rgb == 2 : write && (rs & 3) == 3; }
 	void set_6_8_pin(bool state) { m_6_8_pin = state; }
 	uint8_t command_r() const { return m_cra; }
 	unsigned bytes_per_pixel() const;
 	unsigned pixels_per_clock_divisor() const;
+	// Input clocks from a pixel and its BLANK* at the inputs to its analog
+	// output (L481A_C Table 13, pipeline delay).
+	unsigned pipeline_clocks() const;
 	rgb_t direct_color(uint32_t pixel, uint8_t overlay = 0) const;
 	// Output remains blank during Bt481 color chip (RAMDAC) wake-up recovery,
 	// even with B0 clear.
