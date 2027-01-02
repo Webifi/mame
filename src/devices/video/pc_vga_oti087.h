@@ -51,7 +51,7 @@ class oak_oti087_vga_device : public svga_device
 	// Call once at the beginning of the CPU/DMA memory MC, not after its
 	// data transfer. Its saved wait count remains inside that MC, so BUSREQ
 	// cannot skip IOCHRDY. The board combines it with U15 Z180 memory
-	// decoder's fixed floor; the Oak service timing is an approximation.
+	// decoder's fixed floor.
 	unsigned memory_wait(offs_t address, bool write, attotime phi);
 
 	void output_divider_w(int divide_by_two);
@@ -203,6 +203,7 @@ class oak_oti087_vga_device : public svga_device
 	u32 chain4_address(u32 address) const;
 	u8 planar_r(u32 address);
 	u8 graphics_write(unsigned plane, u8 data, u8 latch) const;
+	u8 latch_byte(unsigned pos, u32 address) const;
 	void planar_w(u32 address, u8 data);
 	void packed_w(u32 address, u8 data);
 	void latch_diagnostic(unsigned bit, char const *reason, u32 address);
