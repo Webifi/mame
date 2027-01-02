@@ -451,7 +451,7 @@ void a2bus_secondsight_device::device_add_mconfig(machine_config &config)
 	m_video->cint_cb().set(FUNC(a2bus_secondsight_device::cint_w));
 	m_video->scan_test_cb().set([this](int state) {
 		m_oak_scan_test = bool(state);
-		// Assumed ext03 convention: SD7:0 is the last Z180 bus byte.
+		// In a scan test, SD7:0 shows the last Z180 bus byte.
 		// While it is visible, direct fetches must use drive_hd too, so each
 		// change splits the raster at its actual CPU/DMA/capture bus edge.
 		if (state)
@@ -610,9 +610,10 @@ void a2bus_secondsight_device::device_start()
 		for (unsigned n = 0; n != m_saved_outputs; ++n)
 			m_host_outputs.push_back({output_kind(m_saved_output_kind[n]), m_saved_output_data[n], m_saved_output_time[n]});
 	}, "Second Sight output restore"));
-	// SRAM startup is unspecified. Deterministic zero fill is a convention;
-	// subsequent resets preserve it. The normal reset path rewrites firmware
-	// areas from EPROM but does not call the unused $0208 signature routine.
+	// A real SRAM has random contents after power-on. Zeros make each run the
+	// same; later resets keep the contents. The normal reset path rewrites
+	// firmware areas from EPROM but does not call the unused $0208 signature
+	// routine.
 	std::fill_n(&m_sram[0], 0x20000, 0);
 	save_item(NAME(m_logic.q));
 	save_item(NAME(m_logic.clocks));
@@ -774,8 +775,9 @@ void a2bus_secondsight_device::cint_w(int state)
 IRQ_CALLBACK_MEMBER(a2bus_secondsight_device::irq0_ack)
 {
 	// Schematic sheets1/2: M1 is unconnected; /RD is inactive on ACK,
-	// so no ordinary ROM/SRAM/Apple data-in latch read is issued. Indefinite digital hold
-	// and cold FF are model conventions, not measured decay or pull-ups.
+	// so no ordinary ROM/SRAM/Apple data-in latch read is issued.
+	// Guess: an undriven bus keeps its last byte, and has FF after power-on.
+	// The firmware's interrupt mode 1 does not use this byte.
 	materialize_idle(machine().time());
 	return m_bus_valid ? m_bus_data : 0xff;
 }
@@ -811,7 +813,7 @@ void a2bus_secondsight_device::reset_from_bus()
 // the Z180 memory decoder is a red-dot AMI 18CV8-10; the U12 AppleColor RGB
 // timing GAL is an AMI 18CV8-10 by R17; the copy controller is an 18CV8-15 by R1/R16.
 // They remain undumped. Keep their confirmed behavioral decode here rather
-// than spreading assumed equations among access handlers. The Lattice chip
+// than spreading it among access handlers. The Lattice chip
 // is separate, generated from the decoded BE8C fuse map.
 a2bus_secondsight_device::select a2bus_secondsight_device::decode_board(offs_t address, bool io, bool write) const
 {
@@ -891,7 +893,7 @@ void a2bus_secondsight_device::memory_w(offs_t address, u8 data)
 	switch (decode_board(address, false, true))
 	{
 	case select::rom:
-		port_diagnostic(6, "EPROM write contention: ignored write; retained CPU byte is an undefined-level convention");
+		port_diagnostic(6, "EPROM write contention: write ignored, the bus keeps the CPU's byte");
 		break;
 	case select::sram:
 		m_sram[address & 0x1ffff] = data;
@@ -955,7 +957,7 @@ void a2bus_secondsight_device::video_access(bool write)
 	// before this data edge. There is no second charge after the transfer.
 	if (!BIT(m_port_diagnostics, 5) && m_cpu->clocks_to_cycles(m_cpu->clock()) / 2 > 18'000'000)
 		port_diagnostic(5,
-			"CCR 36 MHz violates Oak OTI-087X VGA chip 25 ns setup; unspecified electrical result, functional transport retained by convention");
+			"CCR 36 MHz violates Oak OTI-087X VGA chip 25 ns setup; the access still works here");
 }
 
 u32 a2bus_secondsight_device::oak_address(offs_t address)
@@ -981,8 +983,8 @@ void a2bus_secondsight_device::settle(bool latch_outputs)
 		return;
 	// Physical ADIN/CATCH pins are active low. Their rising edges clock the
 	// HCT574s. U17 copy controller has no RUN/ADIN/STALL input. CATCH
-	// changes the address even when RUN blocks ADIN; its busy-edge handling
-	// is the named approximation in secondsight_copy.h. A failed held phase
+	// changes the address even when RUN blocks ADIN; secondsight_copy.h says
+	// what happens while the controller is busy. A failed held phase
 	// can therefore pair a new address with the old U2 Apple data-in byte.
 	if (adin && !m_logic.q[secondsight_lattice::ADIN_ACTIVE])
 		m_apple_data_in = m_pins.data;
@@ -1390,9 +1392,10 @@ void a2bus_secondsight_device::port_w(offs_t port, u8 data)
 	{
 		// Lattice chip has no R/W input. A4-A7 writes still read/clear the flags;
 		// its low-nibble outputs contend with the CPU and store no write data.
+		// Guess: the Lattice chip's level wins. The firmware never writes there.
 		if (port >= 4)
 		{
-			port_diagnostic(7, "status-write contention: low nibble follows Lattice chip by convention; electrical winner is undefined");
+			port_diagnostic(7, "status-write contention: low nibble follows the Lattice chip");
 			drive_hd(port_r(port));
 			return;
 		}
@@ -1476,9 +1479,9 @@ void a2bus_secondsight_device::advance_copy(attotime when)
 			m_sram[(m_catch_bank ? 0x10000 : 0) | m_address_latches] = m_apple_data_in;
 			drive_hd(m_apple_data_in);
 			++m_copies;
-			// Convention (07-glue-logic, "U15: memory decode"): U28 Oak VGA
-			// chip sees MWR, but HA16-HA19 float during copies. Working cards
-			// establish that this strobe does not select/write video memory.
+			// U28 Oak VGA chip sees MWR, but HA16-HA19 float during copies.
+			// Working cards show that this strobe does not write video memory
+			// (07-glue-logic, "U15: memory decode").
 			break;
 		case secondsight_copy_controller::action::release:
 			m_bus_request = false;

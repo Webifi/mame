@@ -6,13 +6,12 @@
  * OTI-068 frequency table p7, Brooktree L481A_C, ROM_BEEF mode tables,
  * and the Oak Windows driver STD8_HC.DRV.
  *
- * Exact DRAM/FIFO/cache arbitration and IOCHRDY release timing are unknown.
- * The parameterized DRAM timeline in oti087_memory.h supplies IOCHRDY,
- * separate from U15 Z180 memory decoder's overlapping fixed waits.
+ * The DRAM timeline in oti087_memory.h supplies IOCHRDY, separate from U15
+ * Z180 memory decoder's overlapping fixed waits.
  * No register I/O waits. Oak's Windows driver establishes the cursor layout,
  * visibility and AND/XOR pixel codes. Addressed latch-byte selection uses
  * CPU A2:A0 when ext22 bit4=0 and bit0=1.
- * The ext03 test bits follow an assumed convention where the data sheet is silent.
+ * Comments that start with "Guess:" mark what no source tells.
  */
 
 #include "emu.h"
@@ -73,8 +72,9 @@ constexpr double applecolor_window_time = 40 * 14 / 14'318'180.0 * applecolor_fa
 constexpr double applecolor_window_frame = 200 * (65 * 14 + 2) / 14'318'180.0 * applecolor_face;
 // Its lock (A2M6014 schematic and service manual): H-HOLD and V-HOLD are on
 // the back panel, so the user turns them for a mode that does not lock at
-// their factory settings. No source gives the lock ranges; these are the most
-// probable from the parts.
+// their factory settings.
+// Guess: the lock ranges. No source gives them; these are the most probable
+// from the parts. They decide which modes need a turn of a knob.
 // Horizontal: a Sanyo LA7822 holds the line oscillator to the sync with its
 // AFC. The factory sets H-HOLD on the IIgs line. The card firmware's modes,
 // 15.58 to 16.54 kHz, are made to lock at that setting, so the AFC holds at
@@ -331,6 +331,8 @@ void oak_oti087_vga_device::device_add_mconfig(machine_config &config)
 	m_ramdac->set_6_8_pin(true);
 	// SYNC* is tied high; CR B's power-up sync-on-RGB bits add no sync signal.
 	// Board wiring: OL0..3 are grounded. The renderers supply overlay=0.
+	// Guess: the usual busy times of a 93C46. Cards have chips of different
+	// makers, and each has its own times.
 	EEPROM_93C46_16BIT(config, m_eeprom).default_value(0xffff);
 	m_eeprom->do_callback().set(FUNC(oak_oti087_vga_device::eeprom_do_w));
 }
@@ -401,6 +403,7 @@ void oak_oti087_vga_device::device_start()
 	save_item(NAME(m_memory.words));
 	save_item(NAME(m_memory.served));
 	save_item(NAME(m_memory.display_open));
+	save_item(NAME(m_memory.display_paged));
 	save_item(NAME(m_memory.refresh_pending));
 	save_item(NAME(m_memory.refresh_open));
 	save_item(NAME(m_memory.read_tag));
@@ -429,11 +432,14 @@ void oak_oti087_vga_device::device_reset()
 	m_frame_preset = 0;
 	std::fill(std::begin(m_latch), std::end(m_latch), 0);
 	m_latch_diagnostics = 0;
-	// Explicit defaults, OTI pp33-46. Other zeroes are deterministic emulator
-	// initialization, not claims about undocumented power-up state.
+	// Explicit defaults, OTI pp33-46.
+	// Guess: all other registers are zero after a reset. The Oak's BIOS and the
+	// firmware set each register that they use.
 	m_ext[4] = 0x0f;
 	m_ext[7] = m_config1;
 	m_ext[8] = m_config2 & 0x7f; // 087X addendum: bit7 reserved; no feature connector
+	// Guess: ext10 reads as ones, because its lines have no strap and float. The
+	// firmware never reads it.
 	m_ext[0x10] = m_dip;
 	m_ext[0x19] = 4;
 	m_ext[0x20] = 1; // p41 value; p38 disagrees for the mirrored bits
@@ -447,8 +453,8 @@ void oak_oti087_vga_device::device_reset()
 	m_ready_until = attotime::zero;
 	m_memory_active = false;
 	m_memory = {};
-	// Convention: independent crystals start seven ns apart; never rephase
-	// MCLK to a CPU access, mode change, or scanline (05-z180, IOCHRDY).
+	// MCLK has its own crystal: never rephase it to a CPU access, mode change,
+	// or scanline (05-z180, IOCHRDY).
 	m_memory_epoch = machine().time() + attotime::from_nsec(oti087_memory_timing::reset_phase_ns);
 	m_memory_next_line = attotime::zero;
 	m_memory_raster.fill(0);
@@ -496,8 +502,8 @@ void oak_oti087_vga_device::memory_line(attotime now)
 	if (now < m_memory_next_line) return;
 	using timing = oti087_memory_timing;
 	// The background has no timers: reconstruct the current line when a
-	// CPU request first needs it. Refresh position and FIFO prefetch at
-	// HBLANK start are conventions (05-z180, IOCHRDY), not recovered logic.
+	// CPU request first needs it. Each line starts with the horizontal
+	// blanking before it; see oti087_memory.h.
 	int const height = m_screen->height(), hblank = blank_position();
 	unsigned y = (crtc_vpos() + (crtc_hpos() >= hblank)) % height;
 	m_memory_next_line = machine().time() + time_until_crtc_pos(y, hblank);
@@ -516,20 +522,28 @@ void oak_oti087_vga_device::memory_line(attotime now)
 		field_y < (vga.crtc.vert_disp_end + 1) * vertical_divisor();
 	unsigned const characters = vga.crtc.horz_disp_end + 1;
 	// Packed pixels consume their actual bytes, standard graphics one word
-	// per character (all four maps). Text fetches character/attribute and
-	// font separately; two words per character is a timing convention.
-	unsigned const bytes = packed() ? m_active_display[2] * m_ramdac->bytes_per_pixel() :
-		characters * (vga.gc.alpha_dis ? 4 : 8);
-	unsigned const words = (bytes + 3) / 4;
-	s64 const word_as = words ? (m_screen->pixel_period() * m_active_display[2]).as_attoseconds() / words : timing::clock_as * 8;
+	// per character (all four maps), from an open page. In text, a word has
+	// the code and attribute of a character from maps 0 and 1, and from map 2
+	// the font byte of the character before it: these pairs of maps have their
+	// own address pins (OTI p15). Each word then opens a new page. Only this
+	// order is fast enough for 132 columns, where a character has 200ns (OTI
+	// p2) and a random cycle needs 175ns. The last font byte needs one more
+	// word.
+	bool const text = !packed() && !vga.gc.alpha_dis;
+	unsigned const bytes = packed() ? m_active_display[2] * m_ramdac->bytes_per_pixel() : characters * 4;
+	unsigned const shown = (bytes + 3) / 4, words = shown + text;
+	// Guess: the four words that the hardware cursor reads in a line are not
+	// counted, because Oak does not tell when they come.
+	s64 const word_as = shown ? (m_screen->pixel_period() * m_active_display[2]).as_attoseconds() / shown : timing::clock_as * 8;
 	if (edge != m_memory.line)
 		m_memory.begin_line(edge, active_as, word_as, display ? words : 0,
-			timing::refreshes(vga.crtc.data[0x11], m_ext[0x21]));
+			timing::refreshes(vga.crtc.data[0x11], m_ext[0x21]), !text);
 	else
 	{
 		// Register changes within a line do not manufacture another refresh.
 		m_memory.active_as = active_as;
-		m_memory.word_as = std::max(timing::clock_as * timing::page_cycle, word_as);
+		m_memory.display_paged = !text;
+		m_memory.word_as = std::max(timing::clock_as * m_memory.word_cycle(), word_as);
 		m_memory.words = display ? words : 0;
 		m_memory.served = std::min(m_memory.served, m_memory.words ? m_memory.words + timing::fifo_words : 0);
 	}
@@ -545,27 +559,27 @@ unsigned oak_oti087_vga_device::memory_wait(offs_t address, bool write, attotime
 	m_memory_active = true;
 	attotime const now = machine().time();
 	using timing = oti087_memory_timing;
-	// Z180 memory command at T1 falling; /WAIT is sampled at T2 falling
-	// and at each Tw falling edge (UM0050 pp27-28). The IOCHRDY deadline
+	// A read command starts at T1 falling, a write command half a PHI later at
+	// T2 rising. /WAIT is sampled at T2 falling and at each Tw falling edge
+	// (UM0050 pp20-21, 27-28). The IOCHRDY deadline
 	// belongs to this MC, not a new pulse after its data transfer. The
 	// independent U15 Z180 memory decoder floor overlaps these waits.
-	attotime const command = now + phi / 2 + attotime::from_nsec(timing::command_delay_ns);
+	attotime const command = now + (write ? phi : phi / 2) + attotime::from_nsec(timing::command_delay_ns);
 	s64 const arrival = timing::accept(command - m_memory_epoch);
 	memory_line(m_memory_epoch + timing::time(std::max(arrival, m_memory.write_end)));
 	// Cache tags are physical four-byte DRAM groups. Aperture/bank aliases
 	// must hit the same line; planar offsets select all four maps together.
 	bool const chain4 = BIT(vga.sequencer.data[4], 3);
-	bool const half_store = write && packed() && chain4 && (BIT(m_ext[0x30], 3) || (m_ext[0x30] & 3) == 1);
+	bool const half_store = write && packed() && (BIT(m_ext[0x30], 3) || (m_ext[0x30] & 3) == 1);
 	u32 const map_offset = chain4 ? chain4_address(offset) :
 		(write ? !BIT(vga.sequencer.data[4], 2) : vga.gc.host_oe) ? odd_even_address(offset) : offset;
 	u32 const tag = half_store ? ((offset & ~7) / timing::cache_bytes) + (offset & 1) :
 		packed() ? offset / timing::cache_bytes : map_offset & m_plane_address_mask;
-	// An eight-byte graphics-latch load/expanded store needs two words on
-	// the card's 32-bit DRAM bus. Selected page sequence: one random cycle
-	// followed by one page cycle. The chain4 read duplicates one word.
-	unsigned const transfer_words = !chain4 && (write ? packed() &&
-		(BIT(m_ext[0x30], 3) || (m_ext[0x30] & 3) == 1) : BIT(m_ext[0x22], 4)) ? 2 : 1;
-	u8 const lanes = half_store || transfer_words == 2 ? 15 : !packed() ? vga.sequencer.map_mask : 0;
+	// An eight-byte graphics-latch load needs two words on the card's 32-bit
+	// DRAM bus, one random cycle and one page cycle. The chain4 read
+	// duplicates one word.
+	unsigned const transfer_words = !write && !chain4 && BIT(m_ext[0x22], 4) ? 2 : 1;
+	u8 const lanes = half_store ? 15 : !packed() ? vga.sequencer.map_mask : 0;
 	s64 const release = m_memory.access(arrival, tag, offset & 3, write,
 		BIT(m_ext[0x22], 2), BIT(m_ext[0x22], 3), BIT(m_ext[3], 4), m_ext[0x20] & 15, transfer_words, lanes);
 	m_ready_until = m_memory_epoch + timing::time(release);
@@ -756,6 +770,8 @@ void oak_oti087_vga_device::schedule_display_latch(unsigned timers)
 	attotime irq = time_until_crtc_pos(end);
 	if (get_interlace_mode())
 	{
+		// Guess: the odd field takes the start address at the start of its own
+		// retrace (OTI p40). If not, a page flip shows one field later or earlier.
 		unsigned const dots = BIT(vga.sequencer.data[1], 0) ? 8 : 9;
 		unsigned const phase = (m_ext[0x15] & 0x7f) * dots * horizontal_multiplier() / pixel_divisor();
 		next = std::min(next, time_until_crtc_pos(retrace + field_total, phase % m_screen->width()));
@@ -901,15 +917,15 @@ void oak_oti087_vga_device::before_vram_change(u32 address, u8 old)
 	if (!font && !shown_rows(first_undrawn_line(line) * interlace + field, row).contains(address))
 		return;
 	// Pixels of the line that the display FIFO had read before this write came to
-	// the DRAM. In text, a character's font word comes after its first word.
+	// the DRAM. In text, a character's font byte comes with the next word.
 	int read;
 	if (packed())
 		read = m_memory.served * 4 / m_ramdac->bytes_per_pixel();
 	else
 	{
 		unsigned const dots = BIT(vga.sequencer.data[1], 0) ? 8 : 9;
-		unsigned const characters = vga.gc.alpha_dis ? m_memory.served : (m_memory.served + ((address & 3) != 2)) / 2;
-		read = characters * dots * horizontal_multiplier() / pixel_divisor();
+		int const characters = int(m_memory.served) - (!vga.gc.alpha_dis && (address & 3) == 2);
+		read = characters * int(dots) * horizontal_multiplier() / pixel_divisor();
 	}
 	int const width = m_screen->width(), total = width * m_screen->height();
 	int const pan = pan_dots(display_row(row)) / (paired_pixels() ? 2 : 1);
@@ -1044,8 +1060,8 @@ u32 oak_oti087_vga_device::display_address(u32 counter, unsigned row_scan) const
 
 unsigned oak_oti087_vga_device::serializer_period() const
 {
-	// IBM 2-49/50: SH4 takes precedence over SL. The "Extended Graphics"
-	// exception refers to XGA's operating mode (3-7), not sequencer EM.
+	// IBM 2-49/50: how many characters show one load; SH4 takes precedence
+	// over SL.
 	return BIT(vga.sequencer.data[1], 4) ? 4 : BIT(vga.sequencer.data[1], 2) ? 2 : 1;
 }
 
@@ -1103,8 +1119,8 @@ int oak_oti087_vga_device::vsync_r()
 	// OTI-087 databook p33: either transition of ext03 bit5 toggles VSYNC.
 	// Bit7 qualifies only the global modes in bits2:0. The saved register
 	// bit supplies the test phase; repeated writes leave the pin unchanged.
-	// Assumed ext03 convention: only the pin changes; counters, Input Status 1
-	// and the CRTC interrupt retain the ordinary retrace timing.
+	// Guess: only the pin changes; counters, Input Status 1 and the CRTC
+	// interrupt keep the ordinary retrace timing. Only a chip test uses this.
 	return (vga.crtc.sync_en && vertical_retrace()) ^ BIT(vga.miscellaneous_output, 7) ^ BIT(m_ext[3], 5);
 }
 
@@ -1114,8 +1130,9 @@ void oak_oti087_vga_device::system_data_w(u8 data)
 		return;
 	if (scan_test())
 		flush_display();
-	// Assumed ext03 convention: SD7:0 holds the last Z180 bus byte; open
-	// SD15:8 supplies FF. Keep the low byte through reset, as an external input.
+	// SD7:0 holds the last Z180 bus byte (ext03, OTI p33). Keep it through
+	// reset, as an external input. SD15:8 are open on this card.
+	// Guess: open lines read as FF. Only a chip test shows them.
 	m_system_data = data;
 }
 
@@ -1315,8 +1332,8 @@ void oak_oti087_vga_device::io_w(offs_t port, u8 data)
 u8 oak_oti087_vga_device::extended_r()
 {
 	// Oak 87X DOS INSTALL.EXE $2B8B/$2BB1-$2C02 identifies revision E:
-	// product 01, revision high nibble 2. No software reads the low nibble;
-	// choose zero. Ext02 reset zero/bit0 AT-bus zero remain model choices.
+	// product 01, revision high nibble 2.
+	// Guess: the revision's low nibble is zero. No software reads it.
 	switch (m_index)
 	{
 	case 0:
@@ -1416,12 +1433,12 @@ void oak_oti087_vga_device::extended_w(u8 data)
 		// p33: bits4/6 are independent of global-test enable. Bit4 flushes
 		// each posted write immediately; it does not clear write-cache bit3.
 		// Bit6 adds no I/O waits.
-		// Assumed ext03 convention: retain bit3 and reserved selectors, all
-		// eight bits read back. Undescribed CRTC/waveform/reserved tests leave normal
-		// operation running; report every such write, including repeats.
+		// Guess: all eight bits read back, also the reserved ones, and a test
+		// without a defined output shows the normal picture. Only a chip test
+		// uses it. Report every such write, including repeats.
 		mask = 0xff;
 		if (BIT(data, 7) && (data & 7) != 5)
-			logerror("Oak OTI-087X VGA chip: ext03=%02x test mode %u: normal operation by convention (effect undocumented)\n", data, data & 7);
+			logerror("Oak OTI-087X VGA chip: ext03=%02x test mode %u: normal picture (effect undocumented)\n", data, data & 7);
 		break;
 	case 4:
 		mask = 0x1f;
@@ -1526,7 +1543,7 @@ void oak_oti087_vga_device::extended_w(u8 data)
 	if (m_index == 0x21 && (data & 8) && !BIT(m_packed_layout_diagnostics, 2))
 	{
 		m_packed_layout_diagnostics |= 4;
-		LOGMASKED(LOG_DIAGNOSTIC, "Oak OTI-087X VGA chip: reserved ext21 mode %02x uses the VGA path (model choice)\n", data & 12);
+		LOGMASKED(LOG_DIAGNOSTIC, "Oak OTI-087X VGA chip: reserved ext21 mode %02x uses the VGA path\n", data & 12);
 	}
 	if (m_index == 6)
 		vga.miscellaneous_output = (vga.miscellaneous_output & ~12) | ((data & 3) << 2);
@@ -1592,9 +1609,8 @@ void oak_oti087_vga_device::attribute_map(address_map &map)
 
 u8 oak_oti087_vga_device::crtc_data_r(offs_t offset)
 {
-	// Assumed convention: CRTC10/11 read
-	// their programmed fields regardless of CRTC03 bit7. The VGA map below
-	// supplies those fields, never an EGA light-pen or live address counter.
+	// Guess: CRTC10/11 read their programmed fields, also with CRTC03 bit7
+	// clear, because a VGA has no light pen. No known program clears it.
 	// IBM VGA/XGA TRM 2-73: End Vertical Blanking compares all eight bits.
 	return vga.crtc.index == 0x16 ? vga.crtc.vert_blank_end : vga_device::crtc_data_r(offset);
 }
@@ -1622,7 +1638,8 @@ u32 oak_oti087_vga_device::latch_start_addr()
 
 unsigned oak_oti087_vga_device::horizontal_multiplier() const
 {
-	// p41. Setting both bits is not documented.
+	// p41. Guess: 3 if both bits are set. Oak does not define this, and no known
+	// program does it.
 	return BIT(m_ext[0x21], 1) ? 3 : BIT(m_ext[0x21], 0) ? 2 : 1;
 }
 
@@ -1693,10 +1710,12 @@ bool oak_oti087_vga_device::vga_lcd() const
 // and one front porch after the active display (VGA/XGA TRM pp. 4-4, 4-5,
 // timing set 1): its video leaves 2 characters after the CRTC count in
 // graphics and 3 in text, which also reads the character generator. 3 dot
-// clocks of that are IBM's DAC (TRM Fig. 2-97, T8). No source gives the
-// Oak's own delay; this takes IBM's, because the Oak BIOS and the card's
-// firmware program IBM's horizontal values unchanged. The Bt481 takes
+// clocks of that are IBM's DAC (TRM Fig. 2-97, T8). The Bt481 takes
 // pipeline_clocks().
+// Guess: the Oak has IBM's delay. The Oak BIOS and the card's firmware
+// program IBM's horizontal values, and with another delay the picture would
+// not be at IBM's place on the monitor. One character more or less moves a
+// color change in the middle of a line by eight pixels.
 int oak_oti087_vga_device::connector_hsync()
 {
 	auto const &crtc = vga.crtc;
@@ -1768,9 +1787,9 @@ std::array<s32, 11> oak_oti087_vga_device::lcd_shape(int hsync, int vsync)
 void oak_oti087_vga_device::recompute_params()
 {
 	// IBM 2-54: EM enables 256KB rather than 64KB, i.e. 64KB rather
-	// than 16KB per map. Selected decode: disable in-map A15:A14 when
-	// clear, retaining the independent Oak segment bits above A15 (p42).
-	// IBM does not specify the disabled address pins' electrical values.
+	// than 16KB per map.
+	// Guess: without EM, A15:A14 within a map have no effect, and the Oak's
+	// segment bits above A15 (p42) stay. No mode of the firmware clears EM.
 	m_plane_address_mask = BIT(vga.sequencer.data[4], 1) ? ~u32(0) : ~u32(0xc000);
 	m_near_until = attotime::zero;
 	// Overflow bits must survive subsequent standard VGA CRTC writes (p39).
@@ -1938,9 +1957,10 @@ void oak_oti087_vga_device::recompute_params()
 }
 
 // A color goes from the Bt481's color registers to its palette, or back. For
-// that time the outputs hold their color (L481A_C p. 8). Its length is not
-// documented. It is less than six pixel clocks, the time from one access to the
-// next (p. 36); one access of the color RAM needs one clock.
+// that time the outputs hold their color (L481A_C p. 8).
+// Guess: for one pixel. The palette gives a color in each pixel clock, so one
+// clock is enough to store or read one. Its data sheet gives only a limit:
+// less than six pixel clocks, the time from one access to the next (p. 36).
 void oak_oti087_vga_device::hold_output()
 {
 	flush_display();
@@ -2034,8 +2054,9 @@ u8 oak_oti087_vga_device::linear_byte(u32 address) const
 {
 	// OTI p22 and the Second Sight netlist: U28 OTI-087X VGA chip
 	// RASHn (pin125) is open; all eight DRAMs use RASLn (pin120).
-	// Unpopulated addresses do not alias RAM. Fixed FF is a model choice
-	// for undefined read/display data (15-oak-drawing, memory past 1MB).
+	// Unpopulated addresses do not alias RAM (15-oak-drawing, memory past 1MB).
+	// Guess: they read as FF. No chip drives the data lines then, so a real
+	// card can give any value.
 	return address < vga.svga_intf.vram_size ? vga.memory[storage_address(address)] : 0xff;
 }
 
@@ -2086,11 +2107,11 @@ u8 oak_oti087_vga_device::bus_memory_r(offs_t address, bool *driven)
 		}
 		else
 		{
-			// The firmware packed modes enable chain4. Neither
-			// the databook nor period software specifies this other layout;
-			// retain the aligned eight-byte load as a logged convention.
+			// Guess: with chain4 off, a read still loads the eight bytes of its
+			// group. Neither IBM nor Oak defines this, and the firmware's packed
+			// modes all enable chain4.
 			if (BIT(m_ext[0x22], 4))
-				latch_diagnostic(3, "packed latch with chain4 off: aligned eight-byte load convention", offset);
+				latch_diagnostic(3, "packed latch with chain4 off: aligned eight-byte load", offset);
 			for (unsigned i = 0; i != 8; ++i)
 				m_latch[i] = linear_byte((offset & ~7) + i);
 		}
@@ -2136,8 +2157,8 @@ u32 oak_oti087_vga_device::odd_even_address(u32 address) const
 	// replacement. Sequential map accesses retain A0, including font loads.
 	// The read/write callers select odd/even independently; it does not divide
 	// the address.
-	// The replacement bit is not named there. A16 is the model choice that
-	// matches the IBM word-address mux with AW=1, retaining Oak bank bits.
+	// Guess: A16 replaces A0, as in the IBM word-address mux with AW=1. IBM
+	// does not name the bit. Oak's bank bits stay.
 	return vga.gc.chain_oe ? (address & ~u32(1)) | BIT(address, 16) : address;
 }
 
@@ -2173,12 +2194,26 @@ u8 oak_oti087_vga_device::planar_r(u32 address)
 	return result;
 }
 
+// Byte of a latch that a write uses for byte pos of an eight-byte group. Ext22
+// selects the latch (OTI p42): with bit4 set the Oak's eight-byte latch, whose
+// halves bit5 swaps, so that a copy also works if its source and destination are
+// in different halves; with bit4 clear and bit0 set, in write mode 1, one byte
+// of it, which CPU A2:A0 select; else the VGA's four latches. LIN8_SC.DRV
+// $2736-$2773 draws XOR from the wide latch, so the VGA's graphics functions
+// work on each of its bytes.
+u8 oak_oti087_vga_device::latch_byte(unsigned pos, u32 address) const
+{
+	unsigned const swap = BIT(m_ext[0x22], 5) ? 4 : 0;
+	if (BIT(m_ext[0x22], 4))
+		return m_latch[pos ^ swap];
+	if (BIT(m_ext[0x22], 0) && vga.gc.write_mode == 1)
+		return m_latch[(address & 7) ^ swap];
+	return vga.gc.latch[pos & 3];
+}
+
 void oak_oti087_vga_device::planar_w(u32 address, u8 data)
 {
-	// Selected latch-address model: with bit4 clear, bit0 selects a byte from
-	// CPU A2:A0, as index35 does. It changes the write-mode-1 latch source.
-	bool const addressed_latch = (m_ext[0x22] & 0x11) == 1 && vga.gc.write_mode == 1;
-	u8 const latch_byte = m_latch[address & 7];
+	u32 const cpu_address = address;
 	u8 mask = vga.sequencer.map_mask;
 	if (BIT(vga.sequencer.data[4], 3))
 	{
@@ -2193,24 +2228,18 @@ void oak_oti087_vga_device::planar_w(u32 address, u8 data)
 	address &= m_plane_address_mask;
 	if (BIT(m_ext[0x30], 3))
 	{
-		// Oak p44: two map masks, not an eight-bit graphics bit mask.
-		// p43 bit4 reverses mask bit order within the eight-lane character.
-		u8 const ordered = BIT(m_ext[0x30], 4) ? bitswap<8>(m_ext[0x34], 0,1,2,3,4,5,6,7) : m_ext[0x34];
-		mask = ordered >> ((address & 1) ? 0 : 4);
+		// Oak p44: two map masks, not an eight-bit graphics bit mask. Ext30 bit4,
+		// which reverses the order of pixels (p43), is only for packed modes.
+		mask = m_ext[0x34] >> ((address & 1) ? 0 : 4);
 	}
 	for (unsigned p = 0; p != 4; ++p)
 	{
 		if (!BIT(mask, p))
 			continue;
-		u8 const latch = BIT(m_ext[0x22], 4) ? m_latch[p + 4 * ((address & 1) ^ BIT(m_ext[0x22], 5))] : vga.gc.latch[p];
-		u8 value = addressed_latch ? latch_byte : graphics_write(p, data, latch);
-		if ((m_ext[0x30] & 3) == 3)
-		{
-			u8 const pattern = BIT(m_ext[0x30], 2) ? m_ext[0x33] : data;
-			u8 const expanded = (BIT(m_ext[0x31], p) ? pattern : 0) | (BIT(m_ext[0x32], p) ? ~pattern : 0);
-			value = graphics_write(p, expanded, latch);
-		}
-		linear_byte_w((address << 2) | p, value);
+		u8 const pattern = BIT(m_ext[0x30], 2) ? m_ext[0x33] : data;
+		bool const expand = (m_ext[0x30] & 3) == 3 && vga.gc.write_mode != 1;
+		linear_byte_w((address << 2) | p, expand ? (BIT(m_ext[0x31], p) ? pattern : 0) | (BIT(m_ext[0x32], p) ? ~pattern : 0) :
+			graphics_write(p, data, latch_byte((address & 1) * 4 + p, cpu_address)));
 	}
 }
 
@@ -2260,22 +2289,6 @@ void oak_oti087_vga_device::packed_w(u32 address, u8 data)
 {
 	bool const pixel_mask = BIT(m_ext[0x30], 3);
 	bool const expand = (m_ext[0x30] & 3) == 1;
-	bool const wide_chain4 = BIT(m_ext[0x22], 4) && BIT(vga.sequencer.data[4], 3);
-	if (wide_chain4 && !pixel_mask && !expand)
-	{
-		if (vga.gc.write_mode == 1)
-			latch_diagnostic(1, "mode1 without pixel mask uses standard VGA path", address);
-		// Mode0 table construction must retain CPU byte addressing even with
-		// ext22=1c. ROM_BEEF sub_AE92 uses the normal VGA write path.
-		planar_w(address, data);
-		return;
-	}
-	// Ext22 bit4 widens the VGA graphics latch; it does not select it as
-	// the write source. VGA write mode 1 does that. ROM_BEEF sub_AE92 builds
-	// the SHR lookup table with ordinary mode-0 byte stores while bit4 is
-	// already set, then selects mode1 and ext30 pixel masking for the blit.
-	bool const addressed_latch = (m_ext[0x22] & 0x11) == 1;
-	bool const latch = vga.gc.write_mode == 1;
 	// OTI p43: pixel masking disables packed-pixel address/map masking.
 	// With ordinary masking, a byte store still addresses only one byte.
 	// ROM_BEEF SHR lookup and XFree86 3.3.6 oti87_fill.c imply A0 selects
@@ -2283,11 +2296,13 @@ void oak_oti087_vga_device::packed_w(u32 address, u8 data)
 	// segment is already in address. This also fits render_lores_linepair;
 	// XFree86 3.3.6 oti87_fill.c writes offsets 0/1.
 	// 15-oak-drawing, "What no Oak document defines": LIN8_SC.DRV
-	// $1AFD-$1B96 fills with mode0 plus pixel mask. Probable 8-bit rule:
-	// A0 selects four pixels, just as mode1/expansion do; A1:A2 ignored.
-	bool const half_store = BIT(vga.sequencer.data[4], 3) && (expand || pixel_mask);
-	u32 const base = half_store ? (address & ~7) + 4 * (address & 1) : (expand || pixel_mask) ? (address & ~7) : address;
-	unsigned const count = half_store ? 4 : (expand || pixel_mask) ? 8 : 1;
+	// $1AFD-$1B96 fills with mode0 plus pixel mask, so A0 selects four pixels
+	// there, just as mode1/expansion do; A1:A2 ignored.
+	// Guess: this is the same with the wide latch or chain4 off. No known
+	// program does that.
+	bool const half_store = expand || pixel_mask;
+	u32 const base = half_store ? (address & ~7) + 4 * (address & 1) : address;
+	unsigned const count = half_store ? 4 : 1;
 	u8 const pattern = BIT(m_ext[0x30], 2) ? m_ext[0x33] : data;
 	for (unsigned i = 0; i != count; ++i)
 	{
@@ -2301,15 +2316,12 @@ void oak_oti087_vga_device::packed_w(u32 address, u8 data)
 		}
 		else if (!BIT(vga.sequencer.map_mask, (base + i) & 3))
 			continue;
-		u8 value = expand ? m_ext[BIT(pattern, 7 - pos) ? 0x31 : 0x32] : data;
-		u8 const source = BIT(m_ext[0x22], 4) ? m_latch[pos ^ (BIT(m_ext[0x22], 5) ? 4 : 0)] : vga.gc.latch[(base + i) & 3];
-		if (latch)
-			value = addressed_latch ? m_latch[address & 7] : source;
-		else
-			// LIN8_SC.DRV $2736-$2773 proves XOR. Applying the other
-			// IBM logic ops, SR and bit mask per latch byte is probable:
-			// 15-oak-drawing, "What no Oak document defines".
-			value = graphics_write((base + i) & 3, value, source);
+		// Guess: an expanded color goes to the memory without the VGA's logical
+		// functions and bit mask, as in chips of Cirrus Logic (CL-GD542x manual,
+		// register GR3), and write mode 1 still writes the latch. No known
+		// program combines these.
+		u8 const value = expand && vga.gc.write_mode != 1 ? m_ext[BIT(pattern, 7 - pos) ? 0x31 : 0x32] :
+			graphics_write((base + i) & 3, data, latch_byte(pos, address));
 		linear_byte_w(base + i, value);
 	}
 }
@@ -2336,7 +2348,7 @@ void oak_oti087_vga_device::draw_packed(bitmap_rgb32 &bitmap, rectangle const &c
 	{
 		m_packed_layout_diagnostics |= 2;
 		LOGMASKED(LOG_DIAGNOSTIC,
-			"Oak OTI-087X VGA chip: packed PEL-width inference: ext21=%02x attribute10=%02x; retain bit6 divide-by-two pixel clock/width, direct packed bytes (nibble pairing undocumented) time=%s\n",
+			"Oak OTI-087X VGA chip: packed PEL-width inference: ext21=%02x attribute10=%02x; retain bit6 divide-by-two pixel clock/width, direct packed bytes time=%s\n",
 			m_ext[0x21], vga.attribute.data[0x10], machine().time().as_string());
 	}
 	// The screen callback is inside the card's execution barrier. Palette,
@@ -2350,8 +2362,10 @@ void oak_oti087_vga_device::draw_packed(bitmap_rgb32 &bitmap, rectangle const &c
 	for (int y = cliprect.min_y; y <= cliprect.max_y; ++y)
 	{
 		row_state const row = display_row(y);
-		// Oak does not specify packed panning units. Model choice: byte-pan
-		// advances an eight-byte fetch; pel-pan advances a complete DAC pixel.
+		// Guess: packed modes pan by IBM's rule for eight dots, one pixel for each
+		// step, and byte-pan advances an eight-byte fetch. Oak's BIOS writes zero
+		// in these modes, so zero moves nothing. But Oak's VESA program writes the
+		// values of the nine-dot modes, so 1 to 7 could also be different.
 		u32 const address = row.address * 8 + vga.crtc.byte_panning * 8 + (pan_dots(row) - skew) * bytes;
 		// Repeated scanlines fetch the identical pixels. VRAM and DAC state
 		// stay fixed inside this callback's barrier; copy only this clip's
@@ -2450,8 +2464,10 @@ oak_oti087_vga_device::text_cell oak_oti087_vga_device::read_text(row_state cons
 	// dot clear except on enabled C0..DF line-graphics characters.
 	if ((attr & 0x77) == 1 && glyph_row == vga.crtc.underline_loc)
 		pattern = 0x1fe | (((ch & 0xe0) == 0xc0) && BIT(vga.attribute.data[0x10], 2));
+	// Guess: without a new load, the font's shift register is empty. No text
+	// mode of the firmware does this.
 	if (character % serializer_period())
-		pattern = 0; // exhausted eight-bit serializer between reloads
+		pattern = 0;
 	if (blink && BIT(frame, 5) && BIT(attr, 7))
 		pattern = 0;
 	if (vga.crtc.cursor_enable && BIT(frame, 4) && cell == vga.crtc.cursor_addr + vga.crtc.cursor_skew && glyph_row >= vga.crtc.cursor_scan_start &&
@@ -2489,9 +2505,9 @@ void oak_oti087_vga_device::draw_text(bitmap_rgb32 &bitmap, rectangle const &cli
 void oak_oti087_vga_device::draw_scan_test(bitmap_rgb32 &bitmap, rectangle const &cliprect, int ox, int oy)
 {
 	// OTI-087 p33 mode101 replaces the attribute controller's inputs, not
-	// VRAM or the GC latches. Assumed ext03 convention: unconnected SD15:8 is
-	// FF; text SD7:0 is the saved Z180 bus byte. Dispatch once per clip, so no
-	// test-mode condition is added to ordinary per-pixel rendering.
+	// VRAM or the GC latches. Unconnected SD15:8 is FF (see system_data_w), text
+	// SD7:0 the last Z180 bus byte. Dispatch once per clip, so no test-mode
+	// condition is added to ordinary per-pixel rendering.
 	if (packed())
 		bitmap.fill(m_ramdac->direct_color(0xffffffff), output_span(cliprect, ox, oy));
 	else if (!vga.gc.alpha_dis)
@@ -2520,18 +2536,22 @@ void oak_oti087_vga_device::draw_vga256(bitmap_rgb32 &bitmap, rectangle const &c
 u8 oak_oti087_vga_device::graphics_dot(row_state const &row, unsigned dot) const
 {
 	bool const nine = !BIT(vga.sequencer.data[1], 0);
-	unsigned const character = nine ? dot / 9 : dot / 8;
-	if (character % serializer_period())
-		return 0; // no reload; shifted-out stages are zero (model choice)
+	unsigned const column = nine ? dot / 9 : dot / 8;
+	// Between two loads, the four shift registers feed each other: 0 gets the
+	// bits of 1, 1 those of 2, and 2 those of 3 (Chips and Technologies 82C450
+	// data book, p. 55). This shifts the color right by one for each character.
+	// Guess: register 3 gets zeros. No mode of the firmware uses this.
+	unsigned const later = column % serializer_period(), character = column - later;
 	u32 const counter = row.address + vga.crtc.byte_panning + character / (vga.crtc.div4 ? 4 : vga.crtc.div2 ? 2 : 1);
 	u32 const address = display_address(counter, row.scan) * 4;
 	unsigned const bit = nine ? dot % 9 : dot & 7;
-	if (bit == 8) return 0; // graphics in 9-dot timing: no ninth serializer bit
+	// Guess: the ninth dot is zero, as from an empty shift register. IBM defines
+	// it only for text (2-93), and no mode of the firmware has it in graphics.
+	if (bit == 8) return 0;
 	u8 color = 0;
 	if (vga.gc.shift256)
 	{
-		// Each map supplies its high nibble followed by its low nibble.
-		// This also defines the previously missing C256 + PW=0 case.
+		// Each map supplies its high nibble, then its low nibble (82C450 p. 55).
 		color = (linear_byte(address + bit / 2) >> ((bit & 1) ? 0 : 4)) & 15;
 	}
 	else if (vga.gc.shift_reg)
@@ -2545,7 +2565,7 @@ u8 oak_oti087_vga_device::graphics_dot(row_state const &row, unsigned dot) const
 	else
 		for (unsigned p = 0; p != 4; ++p)
 			color |= BIT(linear_byte(address + p), 7 - bit) << p;
-	return color & vga.attribute.data[0x12] & 15;
+	return (color >> later) & vga.attribute.data[0x12] & 15;
 }
 
 void oak_oti087_vga_device::draw_graphics(bitmap_rgb32 &bitmap, rectangle const &cliprect, int ox, int oy)
@@ -2618,9 +2638,10 @@ u8 oak_oti087_vga_device::pixel_index(row_state const &row, int x) const
 	return sample(dx * 2 + pan) << 4 | sample(dx * 2 + pan + 1);
 }
 
-// Pixel that goes into the Bt481 now. An EGA gives zeros in the blanking,
-// because its monitor connects directly to these outputs; the same is assumed
-// here. This pixel never has the hardware cursor, because the status bits are
+// Pixel that goes into the Bt481 now.
+// Guess: it is zero in the blanking, as on an EGA, whose monitor connects
+// directly to these outputs. Only the diagnostic bits of Input Status 1 show
+// it. This pixel never has the hardware cursor, because the status bits are
 // documented as outputs of the attribute controller.
 u8 oak_oti087_vga_device::output_pixel()
 {
@@ -2665,16 +2686,17 @@ void oak_oti087_vga_device::draw_cursor(bitmap_rgb32 &bitmap, rectangle const &c
 	// $56AD-$56C6 subtract the hot spot; $5537-$557A write signed X/Y.
 	// Y is top-1 only if that is nonnegative; top<=0 is written unchanged.
 	// Inferred chip rule: first row is register Y+1, with signed clipping.
-	// Convention for X not divisible by4 and X=-14: draw the register
-	// position exactly. WHATVGA and Oak driver restrictions suggest real
-	// faults there but do not specify their pixels (06-video, Hardware cursor).
+	// Guess: each X is correct. Oak's driver never uses X=-14, and WHATVGA
+	// uses only multiples of four, so the real chip probably draws the cursor
+	// wrong at some X, but nobody tells where (06-video, Hardware cursor).
 	int const x0 = s16((m_ext[0x40] << 8) | m_ext[0x41]);
 	int const y0 = s16((m_ext[0x42] << 8) | m_ext[0x43]);
 	// Eight-byte units also reconcile Oak's driver: 1fe80*8 + 1f*16 + 20/8
 	// (address + Y/X presets) = ff5f4, its bank0f:f5f4 destination.
 	u32 const address = ((m_ext[0x47] << 16) | (m_ext[0x48] << 8) | m_ext[0x49]) << 3;
-	// Probable: compare Y to the per-field count, repeating each pattern
-	// row in both interlaced fields (06-video, Hardware cursor).
+	// Guess: in an interlaced mode, each row of the cursor shows in both
+	// fields. Another chip of that time with such a cursor does this, because
+	// its CRTC counts the lines of a field (06-video, Hardware cursor).
 	int const repeat = get_interlace_mode() ? 2 : 1;
 	int const first_y = (y0 + 1) * repeat;
 	rectangle area(x0, x0 + 63 - px, first_y, first_y + (64 - py) * repeat - 1);

@@ -88,7 +88,7 @@ struct secondsight_lattice
  std::array<bool, 64> q{};
  std::array<bool, 64> clocks{};
  // Registered outputs clear at power-up (Lattice 1992 Data Book p4-7).
- // Feedback startup is a convention; firmware initializes those latches.
+ // Guess: the feedback latches start cleared too. The firmware sets them first.
  void power_on() { q.fill(false); clocks.fill(false); q[RUN] = true; }
  // Delta-cycle Boolean evaluation, not a gate-delay simulation.
  static bool state_equal(std::array<bool, 64> const &a, std::array<bool, 64> const &b)

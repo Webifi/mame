@@ -609,12 +609,13 @@ private:
 	// Its IIgs fast/Mega II service periods are an AppleSqueezer approximation.
 	bool m_as_model = false; // fixed by machine configuration
 	bool m_as_cpu_access = false;
-	u8 m_as_speed = 255;
+	u8 m_as_speed = 255; // 0 when acceleration is off
 	u32 m_as_hz = 14'000'000;
 	u32 m_as_capture = 0xffffffff;
 	s16 m_as_palette = -1;
 	u64 m_as_mapping_until = 0;
 	u64 m_as_io_until = 0;
+	u64 m_as_write_until = 0; // end of the last slow write, with acceleration off
 	u32 m_as_io_delay_us = 500;
 	u32 m_as_sound_delay_us = 500;
 	bool m_as_glu_wait = false; // experimental per-access readiness guard, not current-core behavior
@@ -625,6 +626,7 @@ private:
 	emu_timer *m_as_timer = nullptr;
 	emu_timer *m_as_io_timer = nullptr;
 	bool as_access(u32 address, int type, u8 &data, int &cycles);
+	int as_internal(u32 address, int type, u8 data);
 	bool as_shadowed(u32 address);
 	int as_io_class(u32 address, bool write) const;
 	u8 as_api_r(u32 address);
@@ -1122,6 +1124,7 @@ void apple2gs_state::machine_start()
 		save_item(NAME(m_as_hz));
 		save_item(NAME(m_as_mapping_until));
 		save_item(NAME(m_as_io_until));
+		save_item(NAME(m_as_write_until));
 		save_item(NAME(m_as_io_delay_us));
 		save_item(NAME(m_as_sound_delay_us));
 		save_item(NAME(m_as_glu_wait));
@@ -1911,6 +1914,7 @@ void apple2gs_state::machine_reset()
 		m_as_fifo = {};
 		m_as_mapping_until = 0;
 		m_as_io_until = 0;
+		m_as_write_until = 0;
 		m_as_cpu_access = false;
 		m_as_timer->adjust(attotime::never);
 		m_as_io_timer->adjust(attotime::never);
@@ -1919,7 +1923,7 @@ void apple2gs_state::machine_reset()
 		if (cold_start)
 		{
 			m_as_speed = u8(ioport("as_clock")->read());
-			m_as_hz = applesqueezer::nominal_speed(m_as_speed) * 1'000'000;
+			m_as_hz = m_as_speed ? applesqueezer::nominal_speed(m_as_speed) * 1'000'000 : A2GS_2_8M.value();
 			m_as_dram = {};
 		}
 		as_postload();
@@ -3275,8 +3279,8 @@ void apple2gs_state::as_io_access(u32 address, u64 end)
 {
 	const u16 low = address;
 	const u32 delay = (low >= 0xc03c && low <= 0xc03f) ? m_as_sound_delay_us : m_as_io_delay_us;
-	if (!delay)
-		return;
+	if (!delay || !m_as_speed)
+		return; // with acceleration off, the CPU already runs at this speed
 	// Temporary I/O slowdown is a compatibility approximation. Its duration
 	// and extension from sound accesses to other I/O lack a published timing
 	// specification. Separate controls retain the experimental alternatives.
@@ -3292,7 +3296,7 @@ void apple2gs_state::as_postload()
 	m_maincpu->set_cached_access(g65816_device::cached_access_delegate(&apple2gs_state::as_access, this));
 	m_maincpu->set_data_hook(g65816_device::data_hook_delegate());
 	m_maincpu->set_memory_hook(g65816_device::memory_hook_delegate());
-	m_maincpu->set_internal_hook(g65816_device::internal_hook_delegate());
+	m_maincpu->set_internal_hook(g65816_device::internal_hook_delegate(&apple2gs_state::as_internal, this));
 	as_schedule();
 	if (m_as_io_until)
 		m_as_io_timer->adjust(std::max(attotime::zero, bt_at(m_as_io_until) - machine().time()));
@@ -3335,6 +3339,9 @@ void apple2gs_state::as_api_w(u32 address, u8 data)
 		m_as_dram.write(data, [this](u32 a, u8 v) { m_as_extended[a] = v; });
 	else if (address == applesqueezer::speed_register)
 	{
+		// Acceleration off is a flash setting of the card. This register does not turn it on.
+		if (!m_as_speed)
+			return;
 		const unsigned nominal = applesqueezer::nominal_speed(data);
 		if (nominal)
 		{
@@ -3345,6 +3352,14 @@ void apple2gs_state::as_api_w(u32 address, u8 data)
 		else
 			logerror("AppleSqueezer: unmodeled speed byte %02x; retaining previous speed\n", data);
 	}
+}
+
+// The card keeps internal CPU cycles off the motherboard, but the next access still comes after
+// them. The CPU core counts their clocks itself.
+int apple2gs_state::as_internal(u32 address, int type, u8 data)
+{
+	m_bt_idx++;
+	return 0;
 }
 
 bool apple2gs_state::as_access(u32 address, int type, u8 &data, int &cycles)
@@ -3396,6 +3411,15 @@ bool apple2gs_state::as_access(u32 address, int type, u8 &data, int &cycles)
 	}
 	const bool io_bank = bank == 0xe0 || bank == 0xe1 || (bank < 2 && !(m_shadow & SHAD_IOLC));
 	const bool io = io_bank && low >= 0xc000 && low < 0xd000;
+	// With acceleration off, the CPU waits for its slow writes before it does anything but write.
+	if (!write)
+		now = std::max(now, m_as_write_until);
+	// At 1 MHz a CPU cycle is a Mega II cycle. Here it has the average length, so it can start up
+	// to 2 ticks after its slot. That must not cost the whole slot.
+	const auto bus_start = [this](u64 t)
+	{
+		return (m_speed & SPEED_HIGH) ? std::max(t, m_bt_busfree) : std::max(t - BT_MEGA / 2, m_bt_busfree);
+	};
 	const bool posted = write && (mapped || as_shadowed(address));
 	if (posted && m_as_fifo.count == applesqueezer::write_fifo::capacity)
 	{
@@ -3437,7 +3461,7 @@ bool apple2gs_state::as_access(u32 address, int type, u8 &data, int &cycles)
 		{
 			now = std::max(now, m_bt_busfree);
 			flush(now, true);
-			end = bt_bus(now, as_io_class(address, false));
+			end = bt_bus(bus_start(now), as_io_class(address, false));
 			m_bt_busfree = end;
 			if (!(m_mega_observe && as_io_class(address, false) == BC_MEGA) && !keyglu_host_prepare(address, false, 0, bt_at(end), 3))
 			{
@@ -3462,7 +3486,7 @@ bool apple2gs_state::as_access(u32 address, int type, u8 &data, int &cycles)
 		else
 			data = space.read_byte(address);
 		m_snd_force_on = false;
-		const u64 resume = ((end + m_bt_cycle - 1) / m_bt_cycle) * m_bt_cycle;
+		const u64 resume = !m_as_speed || !(m_speed & SPEED_HIGH) ? end : ((end + m_bt_cycle - 1) / m_bt_cycle) * m_bt_cycle;
 		stall = resume > begin + m_bt_cycle ? resume - begin - m_bt_cycle : 0;
 		if (as_io_class(address, false) == BC_MEGA)
 			as_io_access(address, end);
@@ -3482,12 +3506,16 @@ bool apple2gs_state::as_access(u32 address, int type, u8 &data, int &cycles)
 				data = space.read_byte(address);
 			m_as_cpu_access = false;
 		}
-		if (posted)
+		const bool slow = m_as_capture != 0xffffffff || bank == 0xe0 || bank == 0xe1;
+		if (posted && (io || slow || m_as_speed))
 		{
-			const int cls =
-				io ? as_io_class(address, true) : ((m_as_capture != 0xffffffff || bank == 0xe0 || bank == 0xe1) ? BC_MEGA : BC_RAM);
-			const u64 end = bt_bus(std::max(now, m_bt_busfree), cls);
+			const int cls = io ? as_io_class(address, true) : (slow ? BC_MEGA : BC_RAM);
+			// A write enters the queue when its CPU cycle ends, so a write directly after a read misses
+			// the next Mega II cycle. Recordings of a real card show this free cycle.
+			const u64 end = bt_bus(bus_start(now + m_bt_cycle), cls);
 			m_bt_busfree = end;
+			if (!m_as_speed && cls == BC_MEGA)
+				m_as_write_until = end;
 			applesqueezer::write_entry entry;
 			entry.address = address;
 			entry.data = data;
@@ -3504,6 +3532,13 @@ bool apple2gs_state::as_access(u32 address, int type, u8 &data, int &cycles)
 			as_schedule();
 			if (io && cls == BC_MEGA)
 				as_io_access(address, end);
+		}
+		else if (!m_as_speed && (m_speed & SPEED_HIGH))
+		{
+			// With acceleration off, memory takes as long as on a stock machine, refresh included.
+			const bool rom = bank >= 0xf0 || (io_bank && low >= 0xd000 && !m_lcram && !write);
+			const u64 end = bt_bus(now, slow ? BC_MEGA : (rom ? BC_ROM : BC_RAM));
+			stall = end > begin + m_bt_cycle ? end - begin - m_bt_cycle : 0;
 		}
 		else if (!write)
 			m_btc[BTC_HITS]++; // native private-memory access, no tag lookup
@@ -5235,12 +5270,6 @@ void apple2gs_state::sndglu_arm(bool is_read, u8 data, attotime request)
 	m_sndglu_pend_addr = m_sndglu_addr;
 	m_sndglu_pend_data = data;
 	m_sndglu_strobes = 0;
-	if (m_is_rom3 && is_read)
-	{
-		// Pointer changes after the request never reached a ROM 03 read (three DOCGRADE runs by Geoff Pursell).
-		m_sndglu_lock_addr = m_sndglu_addr;
-		m_sndglu_strobes = 2;
-	}
 	m_sndglu_pending = true;
 	m_sndglu_timer->adjust(std::max(attotime::zero, m_sndglu_busy_until - machine().time()));
 }
@@ -5282,9 +5311,8 @@ void apple2gs_state::sndglu_reg_write(u8 data)
 	{
 		// This byte takes the place of the access that waits. If the slot already
 		// belongs to a read, the read latch opens and keeps what the DOC fetched.
-		// Not on ROM 03: the three runs there never show a fetched byte.
 		if (m_sndglu_pend_read)
-			m_sndglu_pend_fetch = !m_is_rom3 && now + attotime::from_nsec(SNDGLU_COMMIT) >= m_sndglu_host_rise;
+			m_sndglu_pend_fetch = now + attotime::from_nsec(SNDGLU_COMMIT) >= m_sndglu_host_rise;
 		m_sndglu_pend_read = false;
 		// A ZipGS holds the byte in its write latch before the cycle begins.
 		m_sndglu_pend_late = !zip_present() && now + attotime::from_nsec(SNDGLU_DATA) >= m_sndglu_host_rise + attotime::from_nsec(SNDGLU_ROW);
@@ -5718,7 +5746,8 @@ u8 apple2gs_state::c000_r(offs_t offset)
 			}
 			// Real ROM 1 hardware test, upstream #15626: the volume nibble
 			// is write-only and bits 0-4 all read as ones.
-			return (m_sndglu_ctrl & 0x60) | 0x1f | (m_sndglu_pending ? 0x80 : 0);
+			// Busy shows that an access waits. It clears when its DOC cycle starts, before the data moves.
+			return (m_sndglu_ctrl & 0x60) | 0x1f | (m_sndglu_pending && sndglu_now() < m_sndglu_host_rise ? 0x80 : 0);
 
 		case 0x3d:  // SOUNDDATA
 			return machine().side_effects_disabled() ? m_sndglu_dummy_read : sndglu_reg_read();
@@ -8232,6 +8261,7 @@ INPUT_PORTS_START(applesqueezer)
 	PORT_CONFSETTING(0xf7, "8 MHz (nominal)")
 	PORT_CONFSETTING(0xef, "5 MHz (nominal)")
 	PORT_CONFSETTING(0xdf, "3 MHz (nominal)")
+	PORT_CONFSETTING(0x00, "Acceleration off")
 INPUT_PORTS_END
 
 INPUT_PORTS_START(apple2gsas)

@@ -32,8 +32,9 @@ public:
 	// DAC levels measured on Apple IIgs boards, whose volume op-amp drives WVREF
 	// through a diode. Without this the volume is the linear law of the data sheet.
 	void set_iigs_dac(bool iigs) { m_iigs_dac = iigs; }
-	// DOC of a ROM 03 Apple IIgs. Its registers fade later than on a ROM 01 machine,
-	// and a new voice count never makes the scan jump.
+	// DOC that was read in a ROM 03 Apple IIgs. Its registers fade later than in the chip of a
+	// ROM 01 machine, and a scan jump ends one voice earlier. Both boards carry the same part,
+	// so this is most probably a difference between two chips.
 	void set_late_chip(bool late) { m_late_chip = late; }
 	auto irq_func() { return m_irq_func.bind(); }
 	auto adc_func() { return m_adc_func.bind(); }
@@ -173,8 +174,7 @@ private:
 	int slots_until(uint8_t osc) const;
 	bool faded(const oscillator &o) const { return m_tick >= o.refreshed + m_input_clock; }
 	void refresh(uint8_t osc);
-	// Three DOCGRADE runs on ROM 03 machines never showed this.
-	bool held(uint64_t fall) const { return !m_late_chip && fall <= m_held_until; }
+	bool held(uint64_t fall) const { return fall <= m_held_until; }
 	uint32_t wave_address(const oscillator &o) const;
 	u8 register_read(uint8_t address) const;
 	void register_write(uint8_t address, uint8_t data);

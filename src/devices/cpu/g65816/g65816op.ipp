@@ -228,7 +228,10 @@
 // WDC Table 5-7 RMW rows: the modify cycle is between the read and
 // write; 16-bit stores write the high byte first. E-mode retains the
 // compatible old-data write, while native mode performs an internal read.
-#define RMW_READ_8(MODE, A) ([&]() { unsigned v=read_8_##MODE(A); if(FLAG_E) internal_modify(A,u8(v)); else internal_read((A)+1); return v; }())
+// Table 5-7 lists the addresses for 16-bit data, where the address is already
+// on the high byte. With 8-bit data it stays on the byte that was read: the
+// E-mode write would otherwise destroy the next byte.
+#define RMW_READ_8(MODE, A) ([&]() { unsigned v=read_8_##MODE(A); if(FLAG_E) internal_modify(A,u8(v)); else internal_read(A); return v; }())
 #define RMW_READ_16(MODE, A) ([&]() { unsigned v=read_16_##MODE(A); internal_read((A)+1); return v; }())
 #define RMW_WRITE_16(MODE, A, V) do { unsigned v=(V); write_8_##MODE((A)+1,v>>8); write_8_##MODE(A,v); } while (0)
 

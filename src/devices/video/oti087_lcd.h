@@ -466,8 +466,9 @@ inline const uint8_t *picture_line(const Picture &picture, const std::vector<uin
 		size_t(picture.width);
 }
 // The level of sample s at an ADC clock of samples per line. Phase p takes it
-// p/64 of a sample after the start of its period. No source gives where phase
-// 0 falls against the video; here it falls on the HSync leading edge.
+// p/64 of a sample after the start of its period.
+// Guess: phase 0 falls on the HSync leading edge. Another place only changes
+// the number that Auto or the user finds for the sharpest picture.
 inline int sample_level(const Picture &picture, const uint8_t *line, int samples, int s, int phase)
 {
 	const int64_t at = (int64_t(phases) * s + phase) * picture.width, period = int64_t(phases) * samples;
@@ -881,9 +882,9 @@ private:
 // The panel picture as the emulator shows it. The scaler enlarges the
 // capture to the panel's 4:3 area, across and then down, each panel pixel from
 // the 4 samples around its position. A window smaller than the panel shows,
-// in each of its pixels, the average of the panel pixels it covers. No source
-// gives the scaler's start phase; here sample and panel pixel centers line up
-// at both ends.
+// in each of its pixels, the average of the panel pixels it covers.
+// Guess: sample and panel pixel centers line up at both ends. Another start of
+// the scaler moves the picture by less than one sample.
 class Panel
 {
 public:
