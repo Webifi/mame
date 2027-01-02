@@ -1999,7 +1999,7 @@ void apple2gs_state::update_speed()
 	}
 	const bool isfast = (m_speed & SPEED_HIGH) && !(m_speed & m_motors_active);
 	const bool noaccel = !m_accel_fast || m_accel_temp_slowdown;
-	u32 new_speed = accel_speed();
+	u32 new_speed;
 
 	if (isfast && noaccel)
 	{
@@ -2008,6 +2008,10 @@ void apple2gs_state::update_speed()
 	else if (!isfast && (noaccel || BIT(m_accel_gsxsettings, 3) || m_twgs))
 	{
 		new_speed = A2GS_1M.value();
+	}
+	else
+	{
+		new_speed = accel_speed();
 	}
 
 	// Account for the current slice at its original clock before changing domains.
