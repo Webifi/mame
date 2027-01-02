@@ -1965,7 +1965,13 @@ void apple2gs_state::lower_irq(int irq)
 // at 9.4 MHz with $10 and at 0.6 MHz with $F0. A cycle is a whole number of BT ticks.
 u32 apple2gs_state::accel_speed() const
 {
-	const u64 cycle = bt_ticks(m_accel_speed * u64(16 - (m_accel_percent >> 4)) / 16);
+	// No ZipGS/TransWarp is configured, so m_accel_speed stays 0. update_speed()
+	// still evaluates this before replacing it with the stock 1 MHz / 2.8 MHz clock.
+	// bt_ticks() divides by that speed, which trapped with a divide error.
+	const u64 hz = m_accel_speed * u64(16 - (m_accel_percent >> 4)) / 16;
+	if (hz == 0)
+		return 0;
+	const u64 cycle = bt_ticks(hz);
 	return (BT_PER_SEC + cycle / 2) / cycle;
 }
 
