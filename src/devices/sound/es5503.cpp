@@ -510,7 +510,7 @@ void es5503_device::next_slot()
 	if (m_scan_jump)
 	{
 		m_scan_jump = false;
-		m_slot = (m_slot | 0x15) + 1; // 32 is the first refresh slot
+		m_slot = (m_slot | 0x15) + (m_late_chip ? 0 : 1); // 32 is the first refresh slot
 	}
 	else if (m_slot == m_oscsenabled - 1 || m_slot == REFRESH - 1)
 		m_slot = REFRESH;
@@ -732,10 +732,10 @@ void es5503_device::register_write(uint8_t address, uint8_t data)
 	}
 	else if (address == 0xe1)
 	{
-		// A new count that arrives as the last voice starts disturbs the voice
-		// counter of a ROM 01 chip: the scan goes on at (last voice | $15) + 1.
+		// A new count that arrives as the last voice starts disturbs the voice counter.
+		// From voice 1, the scan goes on at voice 22 in a ROM 01 machine and at 21 in a ROM 03 machine.
 		const uint8_t count = ((data >> 1) & 31) + 1;
-		m_scan_jump = !m_late_chip && count != m_oscsenabled && m_slot == m_oscsenabled - 1;
+		m_scan_jump = count != m_oscsenabled && m_slot == m_oscsenabled - 1;
 		m_oscsenabled = count;
 	}
 }

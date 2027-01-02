@@ -5229,12 +5229,6 @@ void apple2gs_state::sndglu_arm(bool is_read, u8 data, attotime request)
 	m_sndglu_pend_addr = m_sndglu_addr;
 	m_sndglu_pend_data = data;
 	m_sndglu_strobes = 0;
-	if (m_is_rom3 && is_read)
-	{
-		// Pointer changes after the request never reached a ROM 03 read (three DOCGRADE runs by Geoff Pursell).
-		m_sndglu_lock_addr = m_sndglu_addr;
-		m_sndglu_strobes = 2;
-	}
 	m_sndglu_pending = true;
 	m_sndglu_timer->adjust(std::max(attotime::zero, m_sndglu_busy_until - machine().time()));
 }
@@ -5276,9 +5270,8 @@ void apple2gs_state::sndglu_reg_write(u8 data)
 	{
 		// This byte takes the place of the access that waits. If the slot already
 		// belongs to a read, the read latch opens and keeps what the DOC fetched.
-		// Not on ROM 03: the three runs there never show a fetched byte.
 		if (m_sndglu_pend_read)
-			m_sndglu_pend_fetch = !m_is_rom3 && now + attotime::from_nsec(SNDGLU_COMMIT) >= m_sndglu_host_rise;
+			m_sndglu_pend_fetch = now + attotime::from_nsec(SNDGLU_COMMIT) >= m_sndglu_host_rise;
 		m_sndglu_pend_read = false;
 		// A ZipGS holds the byte in its write latch before the cycle begins.
 		m_sndglu_pend_late = !zip_present() && now + attotime::from_nsec(SNDGLU_DATA) >= m_sndglu_host_rise + attotime::from_nsec(SNDGLU_ROW);
@@ -5712,7 +5705,8 @@ u8 apple2gs_state::c000_r(offs_t offset)
 			}
 			// Real ROM 1 hardware test, upstream #15626: the volume nibble
 			// is write-only and bits 0-4 all read as ones.
-			return (m_sndglu_ctrl & 0x60) | 0x1f | (m_sndglu_pending ? 0x80 : 0);
+			// Busy shows that an access waits. It clears when its DOC cycle starts, before the data moves.
+			return (m_sndglu_ctrl & 0x60) | 0x1f | (m_sndglu_pending && sndglu_now() < m_sndglu_host_rise ? 0x80 : 0);
 
 		case 0x3d:  // SOUNDDATA
 			return machine().side_effects_disabled() ? m_sndglu_dummy_read : sndglu_reg_read();
